@@ -1,5 +1,7 @@
 # Rust Oxide — Execution Roadmap
 
+> **Status, 2026-12-09.** R-02 to R-25 are implemented. R-26 is dropped. R-01 was overtaken: the first tag was `v0.3.0`. This file is now the history of the feature build-out; open work is in [`BACKLOG.md`](../BACKLOG.md). Two items shipped narrower than their definition of done below, see the notes under Phase 4. `v1.0` is no longer tied to this checklist; it depends on the backlog.
+
 Goal: drive the entire backlog to zero. This document is the single ordered plan. Every item has a stable id (`R-NN`), a definition of done, and an explicit dependency on whatever must land first. Treat each `R-NN` as one PR.
 
 Estimates use `S = ≤ 1 day`, `M = 2–5 days`, `L = 1–2 weeks`, `XL = ≥ 1 month` (solo, full-time).
@@ -80,6 +82,12 @@ Sequence-sensitive. R-18 before R-19 (encryption first, then ACL on top).
 
 **Exit criteria:** every cross-boundary message channel is authenticated + encrypted by default.
 
+**As built (differs from the table above):**
+
+- **R-18** uses AES-256-GCM on config values only (feature `encrypted`), with the key taken as the SHA-256 of the supplied string. There is no SQLCipher and no OS keyring; module metadata and the XAI log stay in plain text.
+- **R-19** added `publish_with_capability`, but plain `publish` is still unguarded, so access control is opt-in.
+- TLS on the mesh and the bus bridge is behind the `tls` feature, not on by default. The exit criterion above is therefore **not met**; the follow-ups are S-01 to S-04 in `BACKLOG.md`.
+
 ---
 
 ## Phase 5 — Real WASM ABI + browser depth (3–4 weeks)
@@ -104,7 +112,7 @@ Sequence-sensitive. R-18 before R-19 (encryption first, then ACL on top).
 
 ---
 
-## Phase 7 — Federated learning (1 month+, single XL effort)
+## Phase 7 — Federated learning (dropped 2026-12-09: no use case)
 
 | Id | Item | Effort | DoD |
 |----|------|--------|-----|
@@ -161,16 +169,16 @@ Phases 1 / 3 can overlap. Phase 6 can overlap with the tail of Phase 5.
 
 **Progress checklist** — copy this section into a tracking issue and check off as items land.
 
-- Phase 0: [ ] R-01 [x] R-02 [x] R-03 [x] R-04
+- Phase 0: [x] R-01 (overtaken: first tag was `v0.3.0`) [x] R-02 [x] R-03 [x] R-04
 - Phase 1: [x] R-05 [x] R-06 [x] R-07 [x] R-08 [x] R-09 [x] R-10 [x] R-11
 - Phase 2: [x] R-12 [x] R-13 [x] R-14
 - Phase 3: [x] R-15 [x] R-16 [x] R-17
 - Phase 4: [x] R-18 [x] R-19 [x] R-20 [x] R-21
 - Phase 5: [x] R-22 [x] R-23
 - Phase 6: [x] R-24 [x] R-25
-- Phase 7: [ ] R-26
+- Phase 7: R-26 dropped
 
-When every box is ticked, the backlog is empty and Rust Oxide is at `v1.0`.
+The feature checklist is closed. `v1.0` now depends on `BACKLOG.md` (repo health, security gaps, proof on real inputs).
 
 ---
 

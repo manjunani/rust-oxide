@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 # build / test
 cargo build                          # whole workspace
-cargo test                           # all tests (~98 across workspace)
+cargo test --workspace               # all tests
 cargo test -p <crate>                # single crate
 cargo test -p <crate> <test_name>    # single test
 
@@ -29,11 +29,11 @@ cargo clippy --workspace
 cargo fmt --check
 ```
 
-Rust toolchain: `stable` (see `rust-toolchain.toml`). Min version: 1.75.
+Rust toolchain: `stable` (see `rust-toolchain.toml`). Min version: 1.85 (`rust-version` in the workspace `Cargo.toml`).
 
 ## Architecture
 
-"Agent-Native OS" — a kernel + plugin stack where every capability is a `Module` on a message bus.
+An agent toolkit (not an operating system): an in-process kernel plus crates where every capability is a `Module` on a message bus. Docs must not claim more than the code does; see "Known limitations" in `README.md`.
 
 ### Layer model
 

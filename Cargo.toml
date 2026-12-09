@@ -20,7 +20,7 @@ rust-version = "1.85"
 authors = ["Rust Oxide Contributors"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/manjunani/rust-oxide"
-description = "Rust Oxide - The Agent-Native OS"
+description = "Rust Oxide - a Rust toolkit for building AI agents"
 
 [workspace.dependencies]
 tokio = { version = "1.40", features = ["full"] }

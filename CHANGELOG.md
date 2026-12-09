@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — documentation now matches the code (2026-12-09)
+
+- README, USAGE, ROADMAP, BACKLOG and CLAUDE.md no longer call the project an "Agent-Native OS"; it is described as a pre-1.0 agent toolkit.
+- New "Known limitations" section in the README: registry encryption covers config values only (AES-256-GCM, SHA-256 key, no SQLCipher or keyring), bus access control is opt-in, subprocess tools are not sandboxed, the LLM client is OpenAI-compatible only, the proto parser skips `oneof` / `map` / `option`.
+- USAGE "What works today" table updated for everything shipped in R-05 to R-25.
+- `BACKLOG.md` rewritten: it listed R-12 to R-25 as open although they were done. It now holds repo health, security gaps and proof-on-real-inputs work.
+- R-26 (`oxide-fed`, federated learning) dropped.
+- Hard-coded test counts removed from the docs (three different numbers were quoted).
+- Crate descriptions in `Cargo.toml` updated to match.
+
 ### Added — R-11: MCP SSE + WebSocket transports
 
 - **R-11**: `oxide-mcp-server` gains two optional network transports behind
