@@ -136,15 +136,12 @@ enum WireSelector {
 
 fn parse_response(content: &str) -> Option<Selector> {
     let trimmed = content.trim();
-    let json = if let Some(start) = trimmed.find('{') {
-        let end = trimmed.rfind('}')?;
-        if end < start {
-            return None;
-        }
-        &trimmed[start..=end]
-    } else {
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end < start {
         return None;
-    };
+    }
+    let json = &trimmed[start..=end];
     let wire: WireSelector = serde_json::from_str(json).ok()?;
     Some(match wire {
         WireSelector::Role { role, name } => Selector::Role { role, name },
