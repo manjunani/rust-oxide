@@ -6,7 +6,7 @@ A practical, no-marketing tour of what each crate does, how to drive it, and wha
 
 ## 1. What it is, in one paragraph
 
-Rust Oxide is a set of nine cooperating Rust crates that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
+Rust Oxide is a set of nine cooperating Rust crates (pre-1.0, experimental) that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
 
 ---
 
@@ -14,17 +14,17 @@ Rust Oxide is a set of nine cooperating Rust crates that give an AI agent a Unix
 
 | Crate | You can | You cannot (yet) |
 |-------|---------|------------------|
-| `oxide-k` | Boot a kernel, register modules, send `Command`/`Event` envelopes on a bus, store config + module records in SQLite, append XAI decisions, execute `.wasm` (`wasmtime-runtime` feature) | Capability-based access control, encrypted-at-rest registry, on-disk WASM sandbox cache |
+| `oxide-k` | Boot a kernel, register modules, send `Command`/`Event` envelopes on a bus, store config + module records in SQLite, append XAI decisions, execute `.wasm` with a JSON-in / JSON-out ABI (`wasmtime-runtime` feature), encrypt config values (`encrypted` feature), check capability tokens with `publish_with_capability` | Enforce access control by default (plain `publish` is unguarded); encrypt module metadata or the XAI log; derive the key with a salted KDF or read it from the OS keyring; isolate or resource-limit modules |
 | `oxide-compress` | Prune JSON fields, strip HTML/boilerplate, chunk text — both native Rust and WebAssembly (`wasm-pack build --target web`) | Auto-detect "irrelevant" content beyond the static phrase list |
-| `oxide-gen` | Take an OpenAPI 3.x YAML/JSON, a GraphQL SDL, or a `.proto` file → emit a self-contained Rust crate with types, `reqwest` client, `clap` CLI, `SKILL.md`, `mcp.json`, `module.json` | gRPC method bodies are scaffolds that `anyhow::bail!` at runtime (no tonic wiring yet); GraphQL `Subscription` and gRPC `stream` operations are tagged but their bodies also bail; complex schemas (`oneOf`/`anyOf`, deep refs) fall back to `serde_json::Value` |
-| `oxide-browser-sh` | Navigate, click, type, scroll, screenshot, extract Markdown — using real headless Chromium **or** a scraper-backed `MockBackend`. Resolve `Selector::Role` / `Selector::Text` via CDP `Accessibility.getFullAXTree` (with HTML synthesis fallback). Self-heal via rules or via an LLM | Drive iframes deeply (basic synthesis only), fill complex SPA flows that depend on timing, run XPath selectors (returns `Unsupported`) |
-| `oxide-mirror` | Pull deltas from anything implementing `SyncSource`, persist them to SQLite with full provenance, run **read-only** SQL across all mirrored tables, resolve conflicts with `LastWriteWins` / `HighestConfidence` / `KeepLocal` / `MergeJson` | Schema-evolve mirrored tables without re-ingest; trigger live subscriptions back to sources |
-| `oxide-llm-orchestrator` | Call any OpenAI-compatible `/v1/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM, …); summarise text; analyse errors; act as a healing strategy for the browser | Stream tokens (returns the full completion), call tool-use APIs natively, manage cost / rate-limit budgets |
-| `oxide-mcp-server` | Speak MCP JSON-RPC over stdio. Expose subprocess CLIs (`CliTool`) and kernel bus methods (`BusTool`) as MCP tools | Auto-load tools from generated `mcp.json` files (the registry must be built programmatically today); SSE / WebSocket transports |
-| `oxide-graph` | Build an in-memory knowledge graph of typed nodes + labelled edges; ingest mirrored records (foreign-key strings auto-become edges); query by label + property; traverse BFS | Persist to disk; back onto Neo4j / Dgraph (trait seam is there, adapter is future work) |
-| `oxide-mesh` | Spin up an in-process peer fabric over `tokio::mpsc` or a cross-host JSON-line TCP transport. Send `Hello` / `Broadcast` / `Direct` / `Task` / `Result` messages. Maintain `GSet`, `LwwRegister`, `PnCounter` CRDTs | Auth peers, encrypt traffic (TLS), route over libp2p / QUIC, federate actual ML weights |
+| `oxide-gen` | Take an OpenAPI 3.x YAML/JSON, a GraphQL SDL, or a `.proto` file → emit a self-contained Rust crate with types, `reqwest` client (or `tonic` client built by a generated `build.rs`, needs `protoc`), GraphQL subscriptions over WebSocket, `clap` CLI, `SKILL.md`, `mcp.json`, `module.json` | Parse full proto3 (`oneof`, `map` and `option` lines are skipped; imports are not followed); model `oneOf`/`anyOf` and deep refs (they fall back to `serde_json::Value`). Not yet tried on large public specs |
+| `oxide-browser-sh` | Navigate, click, type, scroll, screenshot, extract Markdown — using real headless Chromium (`chromium` feature) **or** a scraper-backed `MockBackend`. Resolve `Selector::Role` / `Selector::Text` via CDP `Accessibility.getFullAXTree` (with HTML synthesis fallback). XPath selectors and iframe scoping on the Chromium backend. Self-heal via rules or via an LLM | XPath on the mock backend (never matches); flows that depend on precise timing |
+| `oxide-mirror` | Pull deltas from anything implementing `SyncSource`, persist them to SQLite with full provenance, run **read-only** SQL across all mirrored tables, resolve conflicts with `LastWriteWins` / `HighestConfidence` / `KeepLocal` / `MergeJson`, migrate the schema with `migrate_to`, drain live `subscribe` streams | Write back to the source |
+| `oxide-llm-orchestrator` | Call any OpenAI-compatible `/v1/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM, …); stream tokens; pass tool definitions and read tool calls; cap dollars, tokens and requests per minute with `BudgetGuard`; summarise text; analyse errors; act as a healing strategy for the browser | Call the Anthropic Messages API natively |
+| `oxide-mcp-server` | Speak MCP JSON-RPC over stdio, SSE (`sse` feature) or WebSocket (`websocket` feature). Expose subprocess CLIs (`CliTool`) and kernel bus methods (`BusTool`) as MCP tools. Auto-load tools from generated `mcp.json` files with `ToolRegistry::load_dir` | Sandbox the subprocesses it starts; authenticate network clients; MCP resources and prompts |
+| `oxide-graph` | Build a knowledge graph of typed nodes + labelled edges in memory, in SQLite (`persist` feature) or in Neo4j (`neo4j` feature, experimental); ingest mirrored records (foreign-key strings auto-become edges); query by label + property; traverse BFS | Rich query language; the Neo4j adapter is only tested against a local container |
+| `oxide-mesh` | Spin up an in-process peer fabric over `tokio::mpsc`, a JSON-line TCP transport with optional TLS (`tls` feature), or libp2p gossip (`libp2p` feature, experimental). Send `Hello` / `Broadcast` / `Direct` / `Task` / `Result` messages. Maintain `GSet`, `LwwRegister`, `PnCounter` CRDTs | Authorize what a connected peer may ask for; federate ML weights (dropped, see `docs/ROADMAP.md`) |
 
-There are **150 tests** that exercise every crate. If a feature has no test it is not in the table above.
+Every crate has tests against fixtures and mocks. Features behind a Cargo feature flag are only tested when that flag is on.
 
 ---
 
@@ -33,7 +33,7 @@ There are **150 tests** that exercise every crate. If a feature has no test it i
 ```bash
 git clone https://github.com/manjunani/rust-oxide
 cd rust-oxide
-cargo test         # ~30s, expect: 150 pass across 22 suites
+cargo test --workspace   # needs no Chrome, LLM key or network
 cargo run -p oxide-k   # boots a kernel demo, prints lifecycle events
 ```
 
@@ -74,7 +74,7 @@ cargo run --bin pet-store-cli -- get-pet --pet-id 42
 
 Override the base URL via `--base-url https://my.api/` or the `OXIDE_BASE_URL` environment variable. Use `--kind graphql` or `--kind grpc` for the other spec formats.
 
-> **Gotcha:** the gRPC generated body returns `anyhow::bail!("gRPC method ... not yet wired")`. Treat it as a scaffold and wire `tonic` in by hand for now.
+> **Gotcha:** a generated gRPC crate has a `build.rs` that runs `tonic-build`, so `protoc` must be on `PATH` to build it.
 
 ### B. Drive a website (mock, no Chrome required)
 
@@ -235,9 +235,10 @@ For cross-host, swap `LocalMesh::new()` for `TcpMesh::serve(addr)` on the listen
 * **It is not a runtime / daemon.** Nothing listens by default. You build a Rust binary, you call the APIs.
 * **It does not provide a web UI.** All output is JSON, Markdown, or stdout.
 * **It does not ship a managed LLM.** Bring your own OpenAI-compatible endpoint.
-* **It does not enforce auth/authz.** The kernel bus, the mesh, and the MCP server all assume a trusted local context. Add TLS / mTLS / token checks at your transport.
+* **It does not enforce auth/authz by default.** The kernel bus, the mesh, and the MCP server all assume a trusted local context. Capability tokens on the bus and TLS on the mesh exist but are opt-in.
+* **It does not sandbox anything.** Generated CLIs and MCP `CliTool`s run with the full rights of the user who started them.
 * **It does not promise zero-downtime upgrades**, hot module reload, or graceful crash recovery — modules are registered programmatically and restart by re-running the host binary.
-* **It is not yet versioned for crates.io.** `0.1.0` is bootstrap quality. APIs will move.
+* **It is not stable.** `0.3.0` is on crates.io, but it is pre-1.0 and APIs will move.
 
 ---
 

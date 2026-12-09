@@ -1,98 +1,53 @@
 # Rust Oxide — Open Backlog
 
-Pending roadmap items not yet implemented. See [`docs/ROADMAP.md`](./docs/ROADMAP.md) for full context, DoD, and sequencing.
+What is still open. Feature history and definitions of done are in [`docs/ROADMAP.md`](./docs/ROADMAP.md).
+Roadmap items R-02 to R-25 are implemented; R-26 (federated learning) is dropped.
 
-Items are ordered by phase (ascending). Each group can be tackled once its phase prerequisites are met.
+The focus now is depth, not new features: make what exists true, safe and proven.
 
----
+## 1. Repo health
 
-## Phase 2 — Generated client maturity
+| Id | Item | Effort |
+|----|------|--------|
+| H-01 | Get CI green on `main` again (check, clippy, test and audit jobs have failed since 2026-05-22) | S-M |
+| H-02 | Merge or close the open Dependabot PRs once CI is green | S |
+| H-03 | Release workflow: drop `--no-verify`, fail the job on a real publish error (skip only "already published") | S |
 
-Sequential: R-12 → R-13 → R-14.
+## 2. Security gaps (docs now state these; the code still has them)
 
-| Id | Item | Effort | Why blocked |
-|----|------|--------|-------------|
-| R-12 | `tonic-build` invocation during oxide-gen gRPC generation | M | None — ready to start |
-| R-13 | Real tonic-wired gRPC dispatch in generated client methods | M | Needs R-12 |
-| R-14 | GraphQL subscription streaming runtime (`graphql-ws` over WS) | M | Needs R-13 |
+| Id | Item | Crate | Effort |
+|----|------|-------|--------|
+| S-01 | Derive the registry key with a salted KDF (Argon2 or HKDF) instead of plain SHA-256 | `oxide-k` | S |
+| S-02 | Encrypt module metadata and the XAI log, or document why not | `oxide-k` | M |
+| S-03 | Make capability checks the default on the bus; unguarded publish becomes an explicit opt-out | `oxide-k` | M |
+| S-04 | `CliTool`: environment allowlist and working-directory restriction; document that there is no OS sandbox | `oxide-mcp-server` | M |
 
-**Crate affected:** `oxide-gen` only.
+## 3. Proof on real inputs
 
----
+| Id | Item | Crate | Effort |
+|----|------|-------|--------|
+| P-01 | CI job that runs `oxide-gen` on 5 to 10 large public specs and `cargo check`s the output | `oxide-gen` | M |
+| P-02 | Replace the hand-written proto parser with descriptor-based parsing (`protox` or `prost-build`) | `oxide-gen` | M |
+| P-03 | Run the MCP server against the official MCP inspector / conformance checks | `oxide-mcp-server` | S |
+| P-04 | Publish before/after token counts for `oxide-compress` on sample pages | `oxide-compress` | S |
 
-## Phase 3 — Persistence + live data
+## 4. Gaps
 
-Parallelizable: R-15 ∥ R-16 ∥ R-17.
+| Id | Item | Crate | Effort |
+|----|------|-------|--------|
+| G-01 | Native Anthropic Messages API client behind the existing `LlmClient` trait | `oxide-llm-orchestrator` | M |
 
-| Id | Item | Effort | Crate |
-|----|------|--------|-------|
-| R-15 | On-disk `PersistentGraph` (SQLite, `persist` feature) | M | `oxide-graph` |
-| R-16 | Mirror schema evolution — `MirrorStore::migrate_to(version)` | M | `oxide-mirror` |
-| R-17 | Live source subscriptions — `SyncSource::subscribe() -> Stream<Delta>` | M | `oxide-mirror` |
+## Not planned
 
----
-
-## Phase 4 — Security hardening
-
-R-18 before R-19. R-20 and R-21 are independent.
-
-| Id | Item | Effort | Crate |
-|----|------|--------|-------|
-| R-18 | Encrypted-at-rest kernel registry (SQLCipher + OS keyring) | M | `oxide-k` |
-| R-19 | Capability-based bus ACL | L | `oxide-k` |
-| R-20 | TLS / mTLS for `TcpMesh` | M | `oxide-mesh` |
-| R-21 | Bus over TLS for cross-process kernels | M | `oxide-k`, `oxide-mesh` |
-
----
-
-## Phase 5 — Real WASM ABI + browser depth
-
-| Id | Item | Effort | Crate |
-|----|------|--------|-------|
-| R-22 | Full WASM host ABI (JSON in/out via linear memory) | L | `oxide-k`, `oxide-compress` |
-| R-23 | iframe drilling + complex SPA flows | M | `oxide-browser-sh` |
-
----
-
-## Phase 6 — Adapters (parallel)
-
-| Id | Item | Effort | Crate |
-|----|------|--------|-------|
-| R-24 | Neo4j `GraphStore` adapter | L | `oxide-graph` |
-| R-25 | libp2p transport for `oxide-mesh` | L | `oxide-mesh` |
-
----
-
-## Phase 7 — Federated learning
-
-| Id | Item | Effort | Crate |
-|----|------|--------|-------|
-| R-26 | New crate `oxide-fed` — federated learning with CRDT weight merge | XL | new crate |
-
----
+- **R-26 `oxide-fed` (federated learning).** Dropped 2026-12-09: no use case, and it adds surface without fixing any weakness above.
+- New crates, transports or adapters until sections 1 to 3 are closed.
 
 ## Manual / repo-settings tasks
 
-| Id | Item | Who |
-|----|------|-----|
-| R-01 | Cut `v0.1.0` tag and confirm release.yml green | maintainer |
-| R-03 | Enable GitHub Code Scanning + Secret Scanning in repo settings | maintainer |
-| —   | Set `LIB_DEPS_PAT` secret in `rust-oxide-lib` repo for CI | maintainer |
+| Item | Who |
+|------|-----|
+| Set `LIB_DEPS_PAT` secret in the `rust-oxide-lib` repo for CI | maintainer |
 
 ---
 
-## Release gates
-
-| Tag | Prerequisite phases closed |
-|-----|---------------------------|
-| `v0.2.0` | Phase 1 fully closed (R-11 ✅ closes it) |
-| `v0.3.0` | Phase 2 closed |
-| `v0.4.0` | Phase 3 closed |
-| `v0.5.0` | Phase 4 closed |
-| `v0.6.0` | Phase 5 closed |
-| `v0.7.0` | Phase 6 closed |
-| `v1.0.0` | Phase 7 closed |
-
----
-
-*Last updated: 2026-05-20. Cross-reference with [`docs/ROADMAP.md`](./docs/ROADMAP.md) checklist.*
+*Last updated: 2026-12-09.*

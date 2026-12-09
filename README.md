@@ -1,10 +1,12 @@
 # Rust Oxide
 
-**The Agent-Native OS** — a high-performance Rust toolchain that gives AI agents a unified, intelligent, and secure interface to structured APIs (OpenAPI, GraphQL, gRPC) and unstructured web content.
+A Rust toolkit for building AI agents: turn API specs (OpenAPI, GraphQL, gRPC) into typed clients, CLIs and MCP tools, drive a browser, cut tokens, mirror remote data into local SQLite, and pass messages between modules and peers.
+
+> **Maturity: pre-1.0, experimental.** One maintainer, no production users yet. APIs will change. It is a set of libraries you compose in your own binary, not an operating system: there is no scheduler, no process isolation and no resource limiting. Read [Known limitations](#known-limitations) before relying on any security-related feature.
 
 ## Status
 
-Bootstrap phases shipped:
+Crates and what each does today (`oxide-mesh` libp2p and `oxide-graph` Neo4j support are the least exercised parts; treat them as experimental):
 
 | Phase | Crate | What it does |
 |-------|-------|--------------|
@@ -24,7 +26,9 @@ Bootstrap phases shipped:
 | 8 | `oxide-mesh::crdt` | `GSet`, `LwwRegister`, `PnCounter` CRDT primitives for eventually-consistent federated state |
 | 8 | CI / Release / Docs | GitHub Actions workflows for fmt + clippy + test + WASM + cross-platform release + `crates.io` publish, plus `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, dual MIT/Apache-2.0 license |
 
-**Tested workspace state:** `cargo test` → 150 pass · `cargo clippy --workspace --all-targets -- -D warnings` → clean · `cargo fmt --all -- --check` → clean.
+Added after the bootstrap (roadmap R-05 to R-25, see [`docs/ROADMAP.md`](./docs/ROADMAP.md)): LLM token streaming, tool-call passthrough and a budget guard; MCP tool auto-discovery plus SSE and WebSocket transports; `tonic-build` gRPC clients and GraphQL subscriptions in `oxide-gen`; SQLite and Neo4j graph stores; mirror migrations and live subscriptions; an optional encrypted config store and capability tokens in `oxide-k`; TLS and libp2p transports for `oxide-mesh`; a JSON-in / JSON-out WASM ABI; XPath and iframe support in the Chromium backend.
+
+**Verification:** run `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` yourself, or check the latest [CI run](https://github.com/manjunani/rust-oxide/actions/workflows/ci.yml). This README no longer quotes a test count, because quoted counts went stale.
 
 ## Architecture at a glance
 
@@ -89,22 +93,21 @@ Clone it as a sibling directory (`../rust-oxide-lib`) — the path deps wire up 
 
 ```
 rust-oxide/
-├── Cargo.toml
+├── Cargo.toml                   # workspace
 ├── rust-toolchain.toml
 ├── crates/
-│   ├── oxide-k/                 # Layer 1 native micro-kernel
-│   │   └── src/{lib, main, kernel, module, bus, registry, manifest, error}.rs
-│   ├── oxide-compress/          # Layer 2 WASM plugin
-│   │   └── src/lib.rs
+│   ├── oxide-k/                 # kernel: bus, modules, registry, XAI log, WASM executor
+│   ├── oxide-compress/          # token compression (native + WASM)
 │   ├── oxide-gen/               # spec-to-crate generator
-│   │   ├── src/{lib, main, ir, error}.rs
-│   │   ├── src/parsers/{openapi, graphql, proto, naming}.rs
-│   │   ├── src/emit/{cargo, rust_lib, rust_cli, skill, mcp, manifest}.rs
-│   │   └── tests/{integration, fixtures/}
-│   └── oxide-browser-sh/        # self-healing browser automation
-│       └── src/{lib, backend, mock, chromium, accessibility,
-│                  session, healing, extract, kernel, action, error}.rs
-└── README.md
+│   ├── oxide-browser-sh/        # self-healing browser automation
+│   ├── oxide-mirror/            # event-sourced SQLite mirror
+│   ├── oxide-llm-orchestrator/  # LLM client, prompts, budget guard, healing
+│   ├── oxide-mcp-server/        # MCP server: stdio, SSE, WebSocket
+│   ├── oxide-graph/             # knowledge graph: in-memory, SQLite, Neo4j
+│   └── oxide-mesh/              # peer messaging: in-process, TCP/TLS, libp2p, CRDTs
+├── docs/{architecture, ROADMAP}.md
+├── USAGE.md                     # operator's manual
+└── BACKLOG.md                   # what is still open
 ```
 
 ## `oxide-k` — micro-kernel
@@ -356,12 +359,28 @@ Stored in a `xai_decisions` SQLite table next to `modules` / `config`. Queryable
 
 GraphQL fields under `type Subscription { ... }` are tagged with `StreamingMode::ServerStream`. Proto `rpc Method (stream X) returns (stream Y)` becomes `BidiStream`; the four combinations (`Unary` / `ServerStream` / `ClientStream` / `BidiStream`) map directly. Emitted client methods include a streaming-mode comment and a runtime `anyhow::bail!` stub so callers know to wire `tonic`'s server-streaming or a GraphQL subscription client before relying on them. `SKILL.md` notes the streaming mode per command.
 
+## Known limitations
+
+Stated plainly so nobody builds on a guarantee that is not there.
+
+| Area | What the code does | What it does not do |
+|------|--------------------|---------------------|
+| Registry encryption (`oxide-k`, feature `encrypted`) | AES-256-GCM on **config values only**; the key is the SHA-256 of the string you pass in | No SQLCipher, no OS keyring, no salted key-derivation function (use a high-entropy key, not a password); module metadata and the XAI log are stored in plain text |
+| Bus access control (`oxide-k`) | `publish_with_capability` rejects tokens that were not granted | Plain `publish` is unguarded, so access control is opt-in, not enforced |
+| Generated CLIs and `CliTool` (`oxide-gen`, `oxide-mcp-server`) | Run as ordinary child processes with a timeout | No sandbox: a tool has the full rights of the user that started the server |
+| "Kernel" | Module lifecycle, message bus and state registry inside one process | Not an OS kernel: no scheduling, isolation or resource limits |
+| LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint | No native Anthropic Messages API client |
+| gRPC input (`oxide-gen`) | Hand-written parser for a proto3 subset | `oneof`, `map` and `option` lines are skipped, so those fields are missing from the generated types; imports are not followed; proto2 is untested |
+| Schemas (`oxide-gen`) | Primitives, refs, arrays, objects | `oneOf` / `anyOf` and deep refs fall back to `serde_json::Value` |
+| Real-world testing | Unit and integration tests against fixtures and mocks | Not yet run against large public API specs or under load |
+| Releases | Tag-triggered publish to crates.io | The publish step uses `--no-verify` and downgrades publish errors to warnings |
+
 ## Build & run
 
 ```bash
 # everything
 cargo build
-cargo test                       # 147 tests across the workspace
+cargo test --workspace           # everything that needs no Chrome, LLM key or network
 
 # kernel demo
 cargo run -p oxide-k

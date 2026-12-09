@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Oxide Kernel - micro-kernel core for the Rust Oxide Agent-Native OS"
+description = "Oxide Kernel - in-process kernel (module lifecycle, message bus, state registry) for the Rust Oxide agent toolkit"
 
 [lib]
 name = "oxide_k"
