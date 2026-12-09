@@ -922,7 +922,7 @@ mod tests {
     #[tokio::test]
     async fn migration_registry_is_idempotent() {
         let store = MirrorStore::in_memory().await.unwrap();
-        let mut call_count = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let call_count = std::sync::Arc::new(std::sync::Mutex::new(0u32));
         let counter = call_count.clone();
 
         let registry =
