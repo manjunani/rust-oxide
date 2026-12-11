@@ -124,7 +124,6 @@ pub async fn run_sse(server: Arc<McpServer>, addr: &str) -> Result<()> {
 #[cfg(feature = "websocket")]
 pub async fn run_websocket(server: Arc<McpServer>, addr: &str) -> Result<()> {
     use futures::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
     // Bind with address reuse to avoid transient bind failures in tests

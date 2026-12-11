@@ -27,9 +27,9 @@ async-trait    = { workspace = true }
 chrono         = { workspace = true }
 uuid           = { workspace = true }
 tokio-rustls   = { version = "0.26", optional = true }
-rustls         = { version = "0.23", features = ["ring"], optional = true }
+rustls         = { version = "0.23", features = ["aws_lc_rs"], optional = true }
 rustls-pemfile = { version = "2",    optional = true }
-libp2p         = { version = "0.56", optional = true, features = [
+libp2p         = { version = "0.57", optional = true, features = [
     "gossipsub", "kad", "identify", "noise", "yamux", "tcp", "tokio", "macros",
 ] }
 futures        = { version = "0.3", optional = true }

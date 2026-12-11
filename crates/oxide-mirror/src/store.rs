@@ -556,7 +556,12 @@ impl MirrorStore {
             }
         }
 
-        let rows = sqlx::query(trimmed).fetch_all(&self.pool).await?;
+        // sqlx 0.9 only takes `&'static str` unwrapped; this string is caller-supplied by
+        // design. NOTE: the first-token filter above does not make it read-only
+        // (`WITH ... DELETE` and `PRAGMA x = y` pass). Tracked in BACKLOG.md, S-05.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(trimmed))
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(row_to_json).collect()
     }
 
