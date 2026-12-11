@@ -187,8 +187,8 @@ mod tests {
         use std::sync::Arc;
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-        // Install ring provider (idempotent).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install aws-lc-rs provider (idempotent).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // Generate self-signed cert.
         let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();

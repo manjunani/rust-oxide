@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security — dependency bump clears all `cargo audit` advisories (2026-12-12)
+
+- `cargo update` across the workspace, plus three major bumps needed for patched versions:
+  `sqlx` 0.8 → 0.9, `libp2p` 0.56 → 0.57, `wasmtime` 44 → 48.0.11
+  (51 needs rustc 1.97, so the patched 48.0.x line is used).
+- `oxide-mesh` TLS now uses the `aws-lc-rs` crypto provider with explicit
+  `builder_with_provider`; the `ring` provider and provider-less builders are deprecated in current `rustls`.
+- `sqlx` feature `runtime-tokio-rustls` no longer exists in 0.9; the workspace uses `runtime-tokio` (SQLite needs no TLS).
+- `oxide-mirror`: dynamic SQL in `MirrorStore::query` is wrapped in `AssertSqlSafe`, as sqlx 0.9 requires.
+- Removed an unused import that broke `oxide-mcp-server` builds with the `websocket` feature under `-D warnings`.
+- Added `docs/reviews/2026-12-12-fit-review.md` (independent idea, market and security review); its four high findings are in `BACKLOG.md` as S-05 to S-08.
+
 ### Changed — documentation now matches the code (2026-12-09)
 
 - README, USAGE, ROADMAP, BACKLOG and CLAUDE.md no longer call the project an "Agent-Native OS"; it is described as a pre-1.0 agent toolkit.

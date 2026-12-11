@@ -204,7 +204,10 @@ pub fn tls_server_config(cert_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<rust
         .map_err(|e| anyhow::anyhow!("key parse: {e}"))?
         .ok_or_else(|| anyhow::anyhow!("no private key found"))?;
 
-    let config = rustls::ServerConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
@@ -231,7 +234,10 @@ pub fn tls_client_config(ca_cert_pem: &[u8]) -> anyhow::Result<rustls::ClientCon
             .add(cert)
             .map_err(|e| anyhow::anyhow!("add root: {e}"))?;
     }
-    let config = rustls::ClientConfig::builder()
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(config)
@@ -317,8 +323,8 @@ mod tests {
         use std::sync::Arc;
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-        // Install ring as the default crypto provider (idempotent).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install aws-lc-rs as the default crypto provider (idempotent).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // Generate a self-signed cert for "localhost".
         let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
