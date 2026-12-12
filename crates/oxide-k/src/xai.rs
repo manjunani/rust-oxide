@@ -9,6 +9,10 @@
 //! pool under a dedicated `xai_decisions` table. Records are insert-only;
 //! mutation (rationale edits, severity changes) is intentionally not
 //! supported — XAI must remain truthful.
+//!
+//! The log is **not encrypted**, also when the registry was opened with
+//! `StateRegistry::open_encrypted` (that encrypts config values only). Keep
+//! secrets out of `rationale`, `inputs` and `output`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

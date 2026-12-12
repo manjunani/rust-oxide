@@ -16,6 +16,11 @@ use crate::error::Result;
 pub trait BrowserBackend: Send + Sync {
     /// Navigate to `url`. Returns `Ok(())` once the navigation has been
     /// dispatched (backends are free to also wait for `load`).
+    ///
+    /// Backends do not filter URL schemes. Untrusted URLs (from a model or
+    /// the message bus) must go through
+    /// [`BrowserSession::navigate`](crate::session::BrowserSession::navigate),
+    /// which allows only `http` and `https` by default.
     async fn navigate(&self, url: &str) -> Result<()>;
 
     /// Locate an element via `selector` and dispatch a click.

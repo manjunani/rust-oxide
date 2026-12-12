@@ -84,9 +84,9 @@ Sequence-sensitive. R-18 before R-19 (encryption first, then ACL on top).
 
 **As built (differs from the table above):**
 
-- **R-18** uses AES-256-GCM on config values only (feature `encrypted`), with the key taken as the SHA-256 of the supplied string. There is no SQLCipher and no OS keyring; module metadata and the XAI log stay in plain text.
-- **R-19** added `publish_with_capability`, but plain `publish` is still unguarded, so access control is opt-in.
-- TLS on the mesh and the bus bridge is behind the `tls` feature, not on by default. The exit criterion above is therefore **not met**; the follow-ups are S-01 to S-04 in `BACKLOG.md`.
+- **R-18** uses AES-256-GCM on config values only (feature `encrypted`). Since 2026-12-12 the key is derived with Argon2id and a per-file salt, and each value is bound to its config key name. There is no SQLCipher and no OS keyring; module metadata and the XAI log stay in plain text.
+- **R-19** added capability tokens. Since 2026-12-12 a guarded bus (`MessageBus::guarded()`) refuses every publish without a token issued by its `BusAuthority`; the default bus is still unguarded, so access control is opt-in.
+- TLS on the mesh and the bus bridge is behind the `tls` feature, not on by default. Since 2026-12-12 mutual TLS is available (`tls_server_config_mtls`) and `BusBridge::serve_tls` takes a `BridgePolicy` that denies by default. The exit criterion above is still **not met**; what is left is in `BACKLOG.md`.
 
 ---
 

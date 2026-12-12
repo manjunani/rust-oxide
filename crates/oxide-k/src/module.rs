@@ -235,12 +235,9 @@ impl ModuleManager {
                 let id_owned = id.to_string();
                 drop(map);
                 self.bus
-                    .emit_event(
-                        "kernel",
-                        crate::bus::Event::ModuleStarted {
-                            module_id: id_owned,
-                        },
-                    )
+                    .emit_kernel_event(crate::bus::Event::ModuleStarted {
+                        module_id: id_owned,
+                    })
                     .await?;
                 Ok(())
             }
@@ -265,12 +262,9 @@ impl ModuleManager {
                 let id_owned = id.to_string();
                 drop(map);
                 self.bus
-                    .emit_event(
-                        "kernel",
-                        crate::bus::Event::ModuleStopped {
-                            module_id: id_owned,
-                        },
-                    )
+                    .emit_kernel_event(crate::bus::Event::ModuleStopped {
+                        module_id: id_owned,
+                    })
                     .await?;
                 Ok(())
             }

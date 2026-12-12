@@ -15,6 +15,19 @@
 //! purely-functional [`McpServer::handle_line`] which returns the JSON-RPC
 //! response for a request line. Tests poke `handle_line` directly without
 //! spawning a process or opening a socket.
+//!
+//! # Security
+//!
+//! * **No OS sandbox.** A [`CliTool`](tool::CliTool) child runs with the
+//!   server's user, files and network. It gets a cleared environment plus a
+//!   short allow-list, an optional working directory, a timeout that kills
+//!   it, capped output, and flags built only from keys in its input schema.
+//!   See the [`tool`] module docs.
+//! * [`ToolRegistry::load_dir`](tool::ToolRegistry::load_dir) registers
+//!   programs found under a directory: only use it on folders you trust.
+//! * The optional network transports (features `sse`, `websocket`) bind to
+//!   loopback only, refuse non-loopback `Origin` headers and can require a
+//!   bearer token. See the [`transports`] module docs.
 
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]

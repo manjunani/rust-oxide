@@ -48,9 +48,10 @@ pub struct ModuleManifest {
     /// List of operation ids exposed by the module.
     #[serde(default)]
     pub operations: Vec<String>,
-    /// Capability tokens this module is granted on the bus. Populated by
-    /// the kernel when registering the module; used with
-    /// [`crate::bus::MessageBus::publish_with_capability`].
+    /// Capability names this module asks for (e.g. `"browser:navigate"`).
+    /// Declaring one grants nothing: the embedder decides whether to issue a
+    /// [`crate::bus::CapabilityToken`] for it through
+    /// [`crate::bus::BusAuthority::grant`].
     #[serde(default)]
     pub capabilities: Vec<String>,
 }

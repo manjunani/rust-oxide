@@ -10,6 +10,16 @@
 //!   peers. The wire format is one [`PeerMessage`] per line, so it inter-
 //!   operates with hand-rolled clients (netcat for debugging is fine).
 //!
+//! # Security
+//!
+//! Plain TCP is unauthenticated and unencrypted: trusted networks only. With
+//! the `tls` feature, [`tcp::tls_server_config`] gives server-authenticated
+//! TLS (any client may connect) and [`tcp::tls_server_config_mtls`] requires
+//! client certificates. [`BusBridge`] forwards nothing onto the kernel bus
+//! unless a [`BridgePolicy`] allowlists it, and refuses clients without a
+//! verified certificate unless told otherwise. See the [`tcp`] and
+//! [`bus_bridge`] module docs.
+//!
 //! The protocol is intentionally small — five message kinds — and is
 //! deliberately *not* libp2p. Future federated-learning work will pile gossip
 //! and CRDT primitives on top of this base layer rather than adopting a
@@ -32,7 +42,7 @@ pub mod local;
 pub mod message;
 pub mod tcp;
 
-pub use bus_bridge::BusBridge;
+pub use bus_bridge::{BridgePolicy, BusBridge};
 pub use crdt::{GSet, LwwRegister, PnCounter};
 pub use error::{MeshError, Result};
 pub use kernel::MeshModule;

@@ -1,7 +1,7 @@
 //! # Oxide Kernel (`oxide-k`)
 //!
 //! The `oxide-k` crate is the central micro-kernel of the Rust Oxide Agent-Native OS.
-//! It orchestrates modules, mediates inter-module communication through a secure
+//! It orchestrates modules, mediates inter-module communication through a
 //! message bus, and maintains a global state registry backed by SQLite.
 //!
 //! The kernel is designed around three independent yet cooperating subsystems:
@@ -10,10 +10,13 @@
 //!   [`WasmModule`](module::WasmModule) traits and provides a
 //!   [`ModuleManager`](module::ModuleManager) that handles lifecycle (load, start,
 //!   stop, unload) for both native Rust and WebAssembly plugins.
-//! * [`bus`] – Secure message bus. An asynchronous message-passing layer built on
+//! * [`bus`] – Message bus. An asynchronous message-passing layer built on
 //!   `tokio::sync::mpsc` with strongly-typed [`Command`](bus::Command) and
 //!   [`Event`](bus::Event) messages, plus an [`Envelope`](bus::Envelope) that
-//!   carries provenance metadata.
+//!   carries provenance metadata. Capability checks are on for every publish
+//!   on a [`MessageBus::guarded`](bus::MessageBus::guarded) bus and off on
+//!   the default [`MessageBus::new`](bus::MessageBus::new) /
+//!   [`Kernel::in_memory`](kernel::Kernel::in_memory) bus.
 //! * [`registry`] – Global state registry. A `sqlx`-backed SQLite store (in-memory
 //!   by default for development) for module metadata and configuration values.
 //!

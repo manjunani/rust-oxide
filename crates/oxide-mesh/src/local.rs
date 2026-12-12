@@ -106,6 +106,45 @@ impl LocalMesh {
         ))
     }
 
+    /// Join the mesh as `id`, but refuse to replace a live peer.
+    ///
+    /// Unlike [`LocalMesh::join`], which silently overwrites an existing
+    /// entry, this returns [`MeshError::DuplicatePeer`] when `id` is already
+    /// registered and its [`PeerHandle`] is still alive. An entry whose
+    /// receiver has been dropped is treated as dead and replaced. Network
+    /// transports use this so a remote peer cannot take over an id.
+    pub async fn try_join(
+        &self,
+        id: impl Into<PeerId>,
+        capabilities: Vec<PeerCapability>,
+        topics: Vec<String>,
+    ) -> Result<(PeerHandle, MeshHandle)> {
+        let id: PeerId = id.into();
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let mut peers = self.inner.peers.write().await;
+        if peers.get(&id).is_some_and(|e| !e.sender.is_closed()) {
+            return Err(MeshError::DuplicatePeer(id));
+        }
+        peers.insert(
+            id.clone(),
+            PeerEntry {
+                sender: tx,
+                capabilities,
+                topics,
+            },
+        );
+        Ok((
+            PeerHandle {
+                receiver: rx,
+                id: id.clone(),
+            },
+            MeshHandle {
+                mesh: self.inner.clone(),
+                id,
+            },
+        ))
+    }
+
     /// Disconnect a peer.
     pub async fn leave(&self, id: &PeerId) -> Result<()> {
         self.inner.peers.write().await.remove(id);
@@ -282,5 +321,18 @@ mod tests {
         mesh.join("b", caps("mirror"), vec![]).await.unwrap();
         let dir = mesh.directory().await;
         assert_eq!(dir.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn try_join_rejects_live_duplicate_and_replaces_dead() {
+        let mesh = LocalMesh::new();
+        let (peer, _h) = mesh.try_join("a", caps("x"), vec![]).await.unwrap();
+        assert!(matches!(
+            mesh.try_join("a", caps("y"), vec![]).await,
+            Err(MeshError::DuplicatePeer(id)) if id == "a"
+        ));
+        drop(peer);
+        mesh.try_join("a", caps("y"), vec![]).await.unwrap();
+        assert_eq!(mesh.peer_count().await, 1);
     }
 }

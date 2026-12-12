@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod rust_cli;
 pub mod rust_lib;
+mod safe;
 pub mod skill;
 
 use std::fs;
@@ -56,6 +57,9 @@ impl EmitReport {
 ///     └── main.rs         # clap CLI
 /// ```
 pub fn emit_crate(spec: &ApiSpec, output_dir: &Path) -> Result<EmitReport> {
+    // Everything in the spec is untrusted; make it safe to write as code
+    // before any emitter sees it (each emitter also does this on its own).
+    let spec = &safe::harden(spec);
     ensure_dir(output_dir)?;
     let src_dir = output_dir.join("src");
     ensure_dir(&src_dir)?;

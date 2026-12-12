@@ -233,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn dispatches_navigate_and_emits_event() {
         let backend = Arc::new(MockBackend::new());
-        backend.register_page("/", HTML);
+        backend.register_page("https://example.test/", HTML);
         let session = Arc::new(BrowserSession::new(
             backend.clone(),
             Arc::new(DefaultHealing::new()),
@@ -250,7 +250,7 @@ mod tests {
             Command::Invoke {
                 module_id: DEFAULT_MODULE_ID.into(),
                 method: "navigate".into(),
-                payload: serde_json::json!({"url": "/"}),
+                payload: serde_json::json!({"url": "https://example.test/"}),
             },
         )
         .await
@@ -275,6 +275,25 @@ mod tests {
         }
         Module::stop(&mut module).await.unwrap();
         assert!(saw_ok, "expected to see navigate.ok event");
-        assert_eq!(session.backend().url().await.unwrap(), "/");
+        assert_eq!(
+            session.backend().url().await.unwrap(),
+            "https://example.test/"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_refuses_file_url() {
+        let backend = Arc::new(MockBackend::new());
+        backend.register_page("file:///etc/passwd", HTML);
+        let session = BrowserSession::new(backend.clone(), Arc::new(DefaultHealing::new()));
+        let err = dispatch(
+            &session,
+            "navigate",
+            serde_json::json!({"url": "file:///etc/passwd"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not allowed"), "{err}");
+        assert!(backend.actions().is_empty());
     }
 }

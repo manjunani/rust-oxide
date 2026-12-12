@@ -11,8 +11,11 @@ const RUST_KEYWORDS: &[&str] = &[
     "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "union",
 ];
 
+/// Keywords that cannot be used as raw identifiers.
+const NON_RAW_KEYWORDS: &[&str] = &["self", "super", "crate"];
+
 /// Convert a free-form name into a snake_case Rust identifier, escaping
-/// keywords with `r#`.
+/// keywords with `r#` (or a trailing `_` where `r#` is not allowed).
 pub fn snake_ident(input: &str) -> String {
     let snake = input.to_snake_case();
     let snake = if snake.is_empty() {
@@ -22,7 +25,10 @@ pub fn snake_ident(input: &str) -> String {
     } else {
         snake
     };
-    if RUST_KEYWORDS.contains(&snake.as_str()) {
+    if NON_RAW_KEYWORDS.contains(&snake.as_str()) {
+        // `r#self`, `r#super` and `r#crate` are not valid Rust.
+        format!("{snake}_")
+    } else if RUST_KEYWORDS.contains(&snake.as_str()) {
         format!("r#{snake}")
     } else {
         snake
@@ -34,6 +40,10 @@ pub fn pascal_ident(input: &str) -> String {
     let pascal = input.to_pascal_case();
     if pascal.is_empty() {
         return "Type".to_string();
+    }
+    if pascal == "Self" {
+        // The only PascalCase keyword; it cannot be a type or variant name.
+        return "Self_".to_string();
     }
     if pascal.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("T{pascal}")
@@ -75,7 +85,9 @@ mod tests {
     #[test]
     fn snake_ident_handles_keywords() {
         assert_eq!(snake_ident("type"), "r#type");
-        assert_eq!(snake_ident("Self"), "r#self");
+        assert_eq!(snake_ident("Self"), "self_");
+        assert_eq!(snake_ident("crate"), "crate_");
+        assert_eq!(pascal_ident("self"), "Self_");
         assert_eq!(snake_ident("petId"), "pet_id");
     }
 

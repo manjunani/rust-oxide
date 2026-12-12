@@ -47,7 +47,13 @@ pub struct BrowserSession {
     backend: Arc<dyn BrowserBackend>,
     healing: Arc<dyn HealingStrategy>,
     stats: Mutex<SessionStats>,
+    /// Lower-case URL schemes [`BrowserSession::navigate`] accepts.
+    allowed_schemes: Vec<String>,
 }
+
+/// URL schemes a session navigates to unless more are allowed with
+/// [`BrowserSession::with_allowed_schemes`].
+pub const DEFAULT_ALLOWED_SCHEMES: &[&str] = &["http", "https"];
 
 impl BrowserSession {
     /// Build a session around an explicit healing strategy.
@@ -56,7 +62,74 @@ impl BrowserSession {
             backend,
             healing,
             stats: Mutex::new(SessionStats::default()),
+            allowed_schemes: DEFAULT_ALLOWED_SCHEMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
+    }
+
+    /// Allow [`navigate`](BrowserSession::navigate) to open extra URL schemes
+    /// (for example `file` or `about`) on top of `http` and `https`.
+    ///
+    /// Off by default on purpose: the URL usually comes from a model or from
+    /// the message bus, and `file://` plus `extract` would read local files.
+    /// Only opt in for sessions whose URLs you control.
+    #[must_use]
+    pub fn with_allowed_schemes<I, S>(mut self, schemes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for scheme in schemes {
+            let scheme = scheme.into().trim_end_matches(':').to_ascii_lowercase();
+            if !scheme.is_empty() && !self.allowed_schemes.contains(&scheme) {
+                self.allowed_schemes.push(scheme);
+            }
+        }
+        self
+    }
+
+    /// Check `url` against the session's scheme allow-list.
+    fn check_url(&self, url: &str) -> Result<()> {
+        let reject = |message: String| {
+            Err(BrowserError::Navigation {
+                url: url.chars().take(200).collect(),
+                message,
+            })
+        };
+        // Browsers strip tabs and newlines inside a URL and trim spaces around
+        // it, so `fi\nle:` or ` file:` would still load. Refuse them outright.
+        if url.chars().any(|c| c.is_control()) || url != url.trim() {
+            return reject("URL has control characters or surrounding whitespace".into());
+        }
+        let scheme = match url.split_once(':') {
+            Some((scheme, _))
+                if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+            {
+                scheme.to_ascii_lowercase()
+            }
+            _ => {
+                return reject(
+                    "URL has no scheme; an absolute http:// or https:// URL is required".into(),
+                )
+            }
+        };
+        if !self.allowed_schemes.contains(&scheme) {
+            return reject(format!(
+                "URL scheme `{scheme}` is not allowed (allowed: {}); opt in with \
+                 BrowserSession::with_allowed_schemes",
+                self.allowed_schemes.join(", ")
+            ));
+        }
+        if matches!(scheme.as_str(), "http" | "https") && !url[scheme.len() + 1..].starts_with("//")
+        {
+            return reject("http(s) URL must start with `scheme://`".into());
+        }
+        Ok(())
     }
 
     /// Build a session with the rule-based [`DefaultHealing`] strategy.
@@ -80,8 +153,18 @@ impl BrowserSession {
     // -----------------------------------------------------------------------
 
     /// Navigate to `url`. No healing — navigation failures bubble up.
+    ///
+    /// Only absolute `http://` and `https://` URLs are accepted unless more
+    /// schemes were allowed with
+    /// [`with_allowed_schemes`](BrowserSession::with_allowed_schemes). A
+    /// refused URL returns [`BrowserError::Navigation`] and never reaches the
+    /// backend. The check covers the URL passed in, not redirects or links the
+    /// page itself follows, and it does not block private or link-local hosts.
     pub async fn navigate(&self, url: &str) -> Result<()> {
-        let res = self.backend.navigate(url).await;
+        let res = match self.check_url(url) {
+            Ok(()) => self.backend.navigate(url).await,
+            Err(err) => Err(err),
+        };
         self.record(ActionRecord {
             action: "navigate".into(),
             selector: None,
@@ -242,6 +325,8 @@ mod tests {
           <a id="learn-more" href="/docs">Learn more</a>
         </body></html>"#;
 
+    const URL: &str = "https://example.test/";
+
     fn session_with(backend: Arc<MockBackend>) -> BrowserSession {
         BrowserSession::with_default_healing(backend)
     }
@@ -249,9 +334,9 @@ mod tests {
     #[tokio::test]
     async fn click_succeeds_first_time() {
         let mock = Arc::new(MockBackend::new());
-        mock.register_page("/", HTML);
+        mock.register_page(URL, HTML);
         let session = session_with(mock.clone());
-        session.navigate("/").await.unwrap();
+        session.navigate(URL).await.unwrap();
         session.click(&Selector::css("#cta")).await.unwrap();
         let stats = session.stats();
         let click = stats.history.iter().find(|r| r.action == "click").unwrap();
@@ -263,12 +348,12 @@ mod tests {
     #[tokio::test]
     async fn healing_recovers_after_one_failure() {
         let mock = Arc::new(MockBackend::new());
-        mock.register_page("/", HTML);
+        mock.register_page(URL, HTML);
         let bad = Selector::css(".primary"); // unique among AX nodes → heal-able
         mock.fail_once(bad.clone());
 
         let session = session_with(mock.clone());
-        session.navigate("/").await.unwrap();
+        session.navigate(URL).await.unwrap();
         session.click(&bad).await.expect("heals");
 
         let stats = session.stats();
@@ -281,9 +366,9 @@ mod tests {
     #[tokio::test]
     async fn healing_exhausts_on_unrecoverable_failure() {
         let mock = Arc::new(MockBackend::new());
-        mock.register_page("/", HTML);
+        mock.register_page(URL, HTML);
         let session = session_with(mock);
-        session.navigate("/").await.unwrap();
+        session.navigate(URL).await.unwrap();
         let err = session
             .click(&Selector::css(".does-not-exist"))
             .await
@@ -299,12 +384,58 @@ mod tests {
     #[tokio::test]
     async fn llm_stub_strategy_is_pluggable() {
         let mock = Arc::new(MockBackend::new());
-        mock.register_page("/", HTML);
+        mock.register_page(URL, HTML);
         let session = BrowserSession::new(mock.clone(), Arc::new(LlmStubHealing::new()));
-        session.navigate("/").await.unwrap();
+        session.navigate(URL).await.unwrap();
         session
             .click(&Selector::role_named("button", "Get started"))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn navigate_refuses_non_http_schemes_by_default() {
+        let mock = Arc::new(MockBackend::new());
+        for url in [
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            " file:///etc/passwd",
+            "fi\nle:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<p>x</p>",
+            "chrome://settings",
+            "about:blank",
+            "view-source:https://example.test/",
+            "/etc/passwd",
+            "example.test",
+            "http:example.test",
+            "",
+        ] {
+            mock.register_page(url, HTML);
+            let session = session_with(mock.clone());
+            let err = session.navigate(url).await.unwrap_err();
+            assert!(
+                matches!(err, BrowserError::Navigation { .. }),
+                "{url:?} gave {err:?}"
+            );
+            assert!(!session.stats().history[0].ok);
+        }
+        // Nothing reached the backend.
+        assert!(mock.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn navigate_allows_http_https_and_opted_in_schemes() {
+        let mock = Arc::new(MockBackend::new());
+        for url in ["http://example.test/", "HTTPS://example.test/a?b=c"] {
+            mock.register_page(url, HTML);
+            session_with(mock.clone()).navigate(url).await.unwrap();
+        }
+        let file_url = "file:///tmp/fixture.html";
+        mock.register_page(file_url, HTML);
+        let session = session_with(mock.clone()).with_allowed_schemes(["FILE:"]);
+        session.navigate(file_url).await.unwrap();
+        // Opting in to `file` does not open other schemes.
+        assert!(session.navigate("javascript:alert(1)").await.is_err());
     }
 }

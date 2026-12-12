@@ -19,7 +19,7 @@ path = "src/main.rs"
 [features]
 default = []
 wasmtime-runtime = ["dep:wasmtime"]
-encrypted        = ["dep:aes-gcm", "dep:sha2", "dep:base64ct", "dep:rand"]
+encrypted        = ["dep:aes-gcm", "dep:argon2", "dep:sha2", "dep:base64ct", "dep:rand"]
 # bus-bridge lives in oxide-mesh (avoids circular dep: oxide-mesh already
 # depends on oxide-k). See oxide-mesh::bus_bridge.
 
@@ -36,6 +36,11 @@ async-trait      = { workspace = true }
 uuid             = { workspace = true }
 chrono           = { workspace = true }
 aes-gcm          = { version = "0.10", optional = true }
+# Key derivation for the encrypted registry (Argon2id). No default features:
+# only the raw KDF is used, not the password-hash string format.
+argon2           = { version = "0.6", default-features = false, features = ["alloc"], optional = true }
+# Only for reading rows written by the old unsalted SHA-256 scheme during
+# `StateRegistry::migrate_legacy_encryption`.
 sha2             = { version = "0.10", optional = true }
 base64ct         = { version = "1.6",  features = ["alloc"], optional = true }
 rand             = { version = "0.8",  optional = true }

@@ -3,20 +3,61 @@
 //! Persistent, kernel-owned storage for module metadata and system-wide
 //! configuration.
 //!
-//! For development the registry uses an in-memory SQLite database via `sqlx`.
-//! The production deployment will swap the connection string for an encrypted
-//! on-disk database (e.g. via SQLCipher). The public API of [`StateRegistry`]
-//! is identical in both cases.
+//! The registry uses SQLite via `sqlx`: in memory ([`StateRegistry::in_memory`])
+//! or a plain file ([`StateRegistry::connect`]). With the `encrypted` Cargo
+//! feature, [`StateRegistry::open_encrypted`] encrypts configuration *values*.
 //!
 //! ## Schema
 //!
-//! Two simple tables:
-//!
 //! * `modules` – one row per registered module.
 //! * `config` – key/value store for arbitrary configuration values.
+//! * `registry_meta` – created by `open_encrypted` only; holds the random
+//!   salt for key derivation.
 //!
 //! Configuration values are stored as JSON text so callers can persist any
 //! `serde::Serialize` type.
+//!
+//! ## What `open_encrypted` protects, and what it does not
+//!
+//! Encrypted (AES-256-GCM, fresh random nonce per write):
+//!
+//! * the **value** of every `config` row written through
+//!   [`StateRegistry::set_config`]. Each ciphertext is bound to its config key
+//!   name, so a value copied onto another key fails to decrypt.
+//!
+//! **Not** encrypted, readable by anyone who can read the file:
+//!
+//! * config **key names** and `updated_at` timestamps;
+//! * the whole `modules` table (ids, names, versions, state, descriptions);
+//! * the XAI decision log ([`crate::xai`], table `xai_decisions`), including
+//!   its `rationale`, `inputs` and `output` columns;
+//! * any other table an extension creates through [`StateRegistry::pool`].
+//!
+//! These stay plain because they are queried, filtered and ordered in SQL;
+//! encrypting them means changing those queries and the stored format, which
+//! is more than this value-level scheme does. Do not put secrets in module
+//! descriptions or XAI records. For whole-file protection use full-disk
+//! encryption or an encrypted volume.
+//!
+//! Also not covered: an attacker with write access to the file can delete
+//! rows, roll a value back to an older ciphertext of the *same* key, or
+//! destroy the salt (which makes values unreadable, not readable). Opening an
+//! encrypted file with plain [`StateRegistry::connect`] and calling
+//! `set_config` writes plain text next to the encrypted rows.
+//!
+//! ## Key derivation and stored format
+//!
+//! The key string is stretched with **Argon2id** (19 MiB, 2 passes, 1 lane)
+//! and a random 16-byte salt stored in `registry_meta`. An empty or
+//! whitespace-only key is rejected. Stored values look like
+//! `v2:base64url(nonce[12] ++ ciphertext ++ tag[16])`; the associated data is
+//! `"oxide-k/registry/config/v2\0" ++ key name`.
+//!
+//! Releases up to 0.3.x used an unsalted SHA-256 of the key string and no
+//! associated data (no `v2:` prefix). Such rows are **not** read
+//! transparently: `get_config` returns an error that names
+//! [`StateRegistry::migrate_legacy_encryption`], which re-encrypts them in
+//! place with the same key string.
 
 #[cfg(feature = "encrypted")]
 use std::sync::Arc;
@@ -33,67 +74,172 @@ use crate::module::{ModuleKind, ModuleMetadata, ModuleState};
 // Optional AES-256-GCM encryption (feature = "encrypted")
 // ---------------------------------------------------------------------------
 
-/// Opaque encryption context used by [`StateRegistry::open_encrypted`].
-///
-/// Encryption is applied **only** to config values; module metadata is plain
-/// text (it contains no secrets). The key is derived from the caller-supplied
-/// string via SHA-256 so any non-empty string is a valid key.
-///
-/// Wire format: `base64url(nonce[12] ++ ciphertext ++ tag[16])`.
+/// Prefix of values written by the current scheme.
+#[cfg(feature = "encrypted")]
+const V2_PREFIX: &str = "v2:";
+/// Domain-separation label that starts the AEAD associated data.
+#[cfg(feature = "encrypted")]
+const V2_AAD_LABEL: &[u8] = b"oxide-k/registry/config/v2\0";
+/// Row in `registry_meta` holding the base64url KDF salt.
+#[cfg(feature = "encrypted")]
+const SALT_META_KEY: &str = "config_kdf_salt";
+#[cfg(feature = "encrypted")]
+const SALT_LEN: usize = 16;
+#[cfg(feature = "encrypted")]
+const NONCE_LEN: usize = 12;
+
+/// Encryption context used by [`StateRegistry::open_encrypted`]. See the
+/// [module docs](self) for the scheme.
 #[cfg(feature = "encrypted")]
 #[derive(Clone)]
 struct RegistryCipher {
+    /// Argon2id-derived key; used for everything that is written.
     cipher: Arc<aes_gcm::Aes256Gcm>,
+    /// Unsalted SHA-256 key of the old scheme; used only by
+    /// `migrate_legacy_encryption` to read old rows.
+    legacy: Arc<aes_gcm::Aes256Gcm>,
+}
+
+/// Why a stored value could not be decrypted.
+#[cfg(feature = "encrypted")]
+enum DecryptError {
+    /// The value has no `v2:` prefix: old scheme, or plain text.
+    NotV2,
+    /// Wrong key, wrong config key name, or corrupted data.
+    Failed(anyhow::Error),
 }
 
 #[cfg(feature = "encrypted")]
 impl RegistryCipher {
-    /// Derive a 256-bit key from `key_str` via SHA-256 and construct a cipher.
-    fn new(key_str: &str) -> Self {
+    /// Derive the keys. Argon2id is deliberately slow (tens of milliseconds
+    /// in release builds); call this off the async runtime.
+    fn derive(key_str: &str, salt: &[u8]) -> anyhow::Result<Self> {
         use aes_gcm::aead::KeyInit;
+        use argon2::{Algorithm, Argon2, Params, Version};
         use sha2::{Digest, Sha256};
 
-        let key_bytes = Sha256::digest(key_str.as_bytes());
-        let cipher = aes_gcm::Aes256Gcm::new(&key_bytes);
-        Self {
+        // Fixed parameters (OWASP's minimum for Argon2id): they are part of
+        // the `v2` format, so changing them needs a new format version.
+        let params = Params::new(19 * 1024, 2, 1, Some(32))
+            .map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?;
+        let mut key = [0u8; 32];
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(key_str.as_bytes(), salt, &mut key)
+            .map_err(|e| anyhow::anyhow!("argon2: {e}"))?;
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| anyhow::anyhow!("aes key: {e}"))?;
+        key.fill(0);
+
+        let legacy_key = Sha256::digest(key_str.as_bytes());
+        let legacy = aes_gcm::Aes256Gcm::new(&legacy_key);
+        Ok(Self {
             cipher: Arc::new(cipher),
-        }
+            legacy: Arc::new(legacy),
+        })
     }
 
-    fn encrypt(&self, plaintext: &str) -> anyhow::Result<String> {
-        use aes_gcm::aead::{AeadCore, AeadMut, OsRng};
+    fn aad(config_key: &str) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(V2_AAD_LABEL.len() + config_key.len());
+        aad.extend_from_slice(V2_AAD_LABEL);
+        aad.extend_from_slice(config_key.as_bytes());
+        aad
+    }
+
+    /// Encrypt `plaintext` so that it only decrypts under `config_key`.
+    fn encrypt(&self, config_key: &str, plaintext: &str) -> anyhow::Result<String> {
+        use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
         use base64ct::{Base64Url, Encoding};
 
         let nonce = aes_gcm::Aes256Gcm::generate_nonce(&mut OsRng);
-        // Aes256Gcm::encrypt_in_place_detached is the underlying operation;
-        // using the simpler `encrypt` API which returns ciphertext + tag appended.
-        let mut cipher = (*self.cipher).clone();
-        let ciphertext = cipher
-            .encrypt(&nonce, plaintext.as_bytes())
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: &Self::aad(config_key),
+                },
+            )
             .map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
 
         let mut blob = nonce.to_vec();
         blob.extend_from_slice(&ciphertext);
-        Ok(Base64Url::encode_string(&blob))
+        Ok(format!("{V2_PREFIX}{}", Base64Url::encode_string(&blob)))
     }
 
-    fn decrypt(&self, encoded: &str) -> anyhow::Result<String> {
-        use aes_gcm::aead::AeadMut;
-        use base64ct::{Base64Url, Encoding};
+    /// Decrypt a `v2:` value stored under `config_key`.
+    fn decrypt(&self, config_key: &str, stored: &str) -> std::result::Result<String, DecryptError> {
+        use aes_gcm::aead::{Aead, Payload};
 
-        let blob =
-            Base64Url::decode_vec(encoded).map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
-        if blob.len() < 12 {
-            return Err(anyhow::anyhow!("encrypted blob too short"));
-        }
-        let (nonce_bytes, ciphertext) = blob.split_at(12);
-        let nonce = aes_gcm::Nonce::from_slice(nonce_bytes);
-        let mut cipher = (*self.cipher).clone();
-        let plaintext = cipher
-            .decrypt(nonce, ciphertext)
-            .map_err(|e| anyhow::anyhow!("decrypt: {e}"))?;
-        String::from_utf8(plaintext).map_err(|e| anyhow::anyhow!("utf8: {e}"))
+        let encoded = stored.strip_prefix(V2_PREFIX).ok_or(DecryptError::NotV2)?;
+        let (nonce, ciphertext) = split_blob(encoded).map_err(DecryptError::Failed)?;
+        let plaintext = self
+            .cipher
+            .decrypt(
+                aes_gcm::Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &Self::aad(config_key),
+                },
+            )
+            .map_err(|_| {
+                DecryptError::Failed(anyhow::anyhow!(
+                    "authentication failed (wrong key, value moved from another \
+                     config key, or corrupted data)"
+                ))
+            })?;
+        String::from_utf8(plaintext).map_err(|e| DecryptError::Failed(anyhow::anyhow!("utf8: {e}")))
     }
+
+    /// Decrypt a value written by the old scheme (SHA-256 key, no associated
+    /// data). `None` if it is not such a value or the key does not match.
+    fn decrypt_legacy(&self, stored: &str) -> Option<String> {
+        use aes_gcm::aead::Aead;
+
+        let (nonce, ciphertext) = split_blob(stored).ok()?;
+        let plaintext = self
+            .legacy
+            .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext.as_slice())
+            .ok()?;
+        String::from_utf8(plaintext).ok()
+    }
+}
+
+/// Split `base64url(nonce ++ ciphertext)` into its two parts.
+#[cfg(feature = "encrypted")]
+fn split_blob(encoded: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    use base64ct::{Base64Url, Encoding};
+
+    let blob = Base64Url::decode_vec(encoded).map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
+    if blob.len() < NONCE_LEN {
+        return Err(anyhow::anyhow!("encrypted blob too short"));
+    }
+    let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
+    Ok((nonce.to_vec(), ciphertext.to_vec()))
+}
+
+/// Reject keys that give no protection.
+#[cfg(feature = "encrypted")]
+fn check_key(key_str: &str) -> Result<()> {
+    if key_str.trim().is_empty() {
+        return Err(KernelError::Other(anyhow::anyhow!(
+            "registry encryption key is empty; refusing to open an encrypted registry \
+             with a key anyone can guess"
+        )));
+    }
+    Ok(())
+}
+
+/// Result of [`StateRegistry::migrate_legacy_encryption`].
+#[cfg(feature = "encrypted")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyMigration {
+    /// Number of config rows re-encrypted with the current scheme.
+    pub migrated: usize,
+    /// Config keys that were left untouched because they are neither in the
+    /// current format nor decryptable with this key under the old scheme
+    /// (plain-text rows, or rows written with a different key).
+    pub skipped: Vec<String>,
 }
 
 /// A record stored in the `modules` table.
@@ -121,7 +267,8 @@ pub struct ModuleRecord {
 ///
 /// Config values are optionally encrypted at rest with AES-256-GCM when the
 /// registry is opened via [`StateRegistry::open_encrypted`] (requires the
-/// `encrypted` Cargo feature).
+/// `encrypted` Cargo feature). Module metadata and the XAI log are never
+/// encrypted; see the [module docs](self).
 #[derive(Clone)]
 pub struct StateRegistry {
     pool: SqlitePool,
@@ -169,17 +316,34 @@ impl StateRegistry {
         Ok(registry)
     }
 
-    /// Open or create an **encrypted** on-disk registry.
+    /// Open or create an on-disk registry whose config **values** are
+    /// encrypted.
     ///
-    /// Config values are stored as AES-256-GCM ciphertext; the key is derived
-    /// from `key_str` via SHA-256. Module metadata rows remain plaintext.
+    /// Values are AES-256-GCM ciphertext bound to their config key name; the
+    /// key is derived from `key_str` with Argon2id and a random salt stored in
+    /// the file. Config key names, module metadata and the XAI log stay plain
+    /// text; see the [module docs](self) for the full list.
+    ///
+    /// On Unix a file created by this call gets mode `0600`; an existing
+    /// file's permissions are left alone.
     ///
     /// To read the key from the environment use
     /// [`StateRegistry::key_from_env`] as the `key_str` argument.
     ///
+    /// # Errors
+    ///
+    /// Fails if `key_str` is empty or only whitespace, or on database errors.
+    /// A wrong key is not detected here: it shows up as a decrypt error on the
+    /// first [`get_config`](Self::get_config).
+    ///
     /// *Requires the `encrypted` Cargo feature.*
     #[cfg(feature = "encrypted")]
     pub async fn open_encrypted(path: &str, key_str: &str) -> Result<Self> {
+        check_key(key_str)?;
+
+        #[cfg(unix)]
+        let existed = std::path::Path::new(path).exists();
+
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true);
@@ -188,9 +352,24 @@ impl StateRegistry {
             .connect_with(options)
             .await?;
 
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| KernelError::Other(anyhow::anyhow!("set registry file mode 0600: {e}")),
+            )?;
+        }
+
+        let salt = load_or_create_salt(&pool).await?;
+        let key_owned = key_str.to_owned();
+        let cipher = tokio::task::spawn_blocking(move || RegistryCipher::derive(&key_owned, &salt))
+            .await
+            .map_err(|e| KernelError::Other(anyhow::anyhow!("key derivation task: {e}")))?
+            .map_err(|e| KernelError::Other(anyhow::anyhow!("key derivation: {e}")))?;
+
         let registry = Self {
             pool,
-            cipher: Some(RegistryCipher::new(key_str)),
+            cipher: Some(cipher),
         };
         registry.migrate().await?;
         Ok(registry)
@@ -199,15 +378,77 @@ impl StateRegistry {
     /// Read the registry encryption key from the `OXIDE_REGISTRY_KEY`
     /// environment variable.
     ///
-    /// Returns an error if the variable is not set or is empty.
+    /// Returns an error if the variable is not set, is not valid Unicode, or
+    /// is empty / only whitespace.
     #[cfg(feature = "encrypted")]
     pub fn key_from_env() -> Result<String> {
-        std::env::var("OXIDE_REGISTRY_KEY").map_err(|_| {
+        let key = std::env::var("OXIDE_REGISTRY_KEY").map_err(|_| {
             KernelError::Other(anyhow::anyhow!(
                 "OXIDE_REGISTRY_KEY env var not set; \
                  set it or call open_encrypted with an explicit key"
             ))
-        })
+        })?;
+        check_key(&key).map_err(|_| {
+            KernelError::Other(anyhow::anyhow!(
+                "OXIDE_REGISTRY_KEY is set but empty; refusing to use an empty encryption key"
+            ))
+        })?;
+        Ok(key)
+    }
+
+    /// Re-encrypt config rows written by the old scheme (unsalted SHA-256
+    /// key, value not bound to its key name; releases up to 0.3.x) with the
+    /// current one. Run it once after upgrading, on a registry opened with
+    /// [`open_encrypted`](Self::open_encrypted) and the **same key string**
+    /// as before.
+    ///
+    /// Rows already in the current format are left alone. Rows that are
+    /// neither current nor decryptable with this key under the old scheme are
+    /// left alone too and reported in [`LegacyMigration::skipped`]. All
+    /// changes happen in one transaction.
+    ///
+    /// Note that the old scheme did not bind values to key names, so this
+    /// cannot tell whether old rows were swapped before the migration.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the registry was not opened with `open_encrypted`, or on
+    /// database errors.
+    #[cfg(feature = "encrypted")]
+    pub async fn migrate_legacy_encryption(&self) -> Result<LegacyMigration> {
+        let cipher = self.cipher.as_ref().ok_or_else(|| {
+            KernelError::Other(anyhow::anyhow!(
+                "migrate_legacy_encryption needs a registry opened with open_encrypted"
+            ))
+        })?;
+
+        let mut report = LegacyMigration::default();
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query("SELECT key, value FROM config ORDER BY key")
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in rows {
+            let key: String = row.try_get("key").map_err(KernelError::Registry)?;
+            let stored: String = row.try_get("value").map_err(KernelError::Registry)?;
+            if stored.starts_with(V2_PREFIX) {
+                continue;
+            }
+            let Some(json) = cipher.decrypt_legacy(&stored) else {
+                report.skipped.push(key);
+                continue;
+            };
+            let fresh = cipher
+                .encrypt(&key, &json)
+                .map_err(|e| KernelError::Other(anyhow::anyhow!("config encrypt: {e}")))?;
+            sqlx::query("UPDATE config SET value = ?1 WHERE key = ?2")
+                .bind(fresh)
+                .bind(&key)
+                .execute(&mut *tx)
+                .await?;
+            report.migrated += 1;
+        }
+        tx.commit().await?;
+        Ok(report)
     }
 
     /// Read-only access to the underlying `sqlx` pool. Used by the XAI
@@ -332,15 +573,16 @@ impl StateRegistry {
 
     /// Persist a configuration value. The value is serialized to JSON.
     ///
-    /// When the registry was opened via [`Self::open_encrypted`] the stored
-    /// value is AES-256-GCM ciphertext; otherwise it is plain JSON.
+    /// When the registry was opened via `open_encrypted` the stored value is
+    /// AES-256-GCM ciphertext bound to `key`; otherwise it is plain JSON.
+    /// The key name itself is always stored in plain text.
     pub async fn set_config<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         let json = serde_json::to_string(value)?;
 
         #[cfg(feature = "encrypted")]
         let stored = if let Some(cipher) = &self.cipher {
             cipher
-                .encrypt(&json)
+                .encrypt(key, &json)
                 .map_err(|e| KernelError::Other(anyhow::anyhow!("config encrypt: {e}")))?
         } else {
             json
@@ -370,7 +612,10 @@ impl StateRegistry {
     /// Fetch a configuration value and deserialize it. Returns
     /// [`KernelError::ConfigNotFound`] if the key does not exist.
     ///
-    /// Transparently decrypts when the registry is encrypted.
+    /// Transparently decrypts when the registry is encrypted. Decryption fails
+    /// (with [`KernelError::Other`]) if the key is wrong, the stored value was
+    /// copied from a different config key, or the value was written by the
+    /// old scheme and not yet migrated.
     pub async fn get_config<T: DeserializeOwned>(&self, key: &str) -> Result<T> {
         let row = sqlx::query("SELECT value FROM config WHERE key = ?1")
             .bind(key)
@@ -385,9 +630,21 @@ impl StateRegistry {
 
         #[cfg(feature = "encrypted")]
         let json = if let Some(cipher) = &self.cipher {
-            cipher
-                .decrypt(&stored)
-                .map_err(|e| KernelError::Other(anyhow::anyhow!("config decrypt: {e}")))?
+            match cipher.decrypt(key, &stored) {
+                Ok(json) => json,
+                Err(DecryptError::NotV2) => {
+                    return Err(KernelError::Other(anyhow::anyhow!(
+                        "config decrypt: value for `{key}` is not in the current encrypted \
+                         format (written by the pre-0.4 scheme, or as plain text); call \
+                         StateRegistry::migrate_legacy_encryption() once to re-encrypt old values"
+                    )))
+                }
+                Err(DecryptError::Failed(e)) => {
+                    return Err(KernelError::Other(anyhow::anyhow!(
+                        "config decrypt for `{key}`: {e}"
+                    )))
+                }
+            }
         } else {
             stored
         };
@@ -416,6 +673,43 @@ impl StateRegistry {
             .await?;
         Ok(res.rows_affected() > 0)
     }
+}
+
+/// Read the KDF salt from `registry_meta`, creating both on first use.
+#[cfg(feature = "encrypted")]
+async fn load_or_create_salt(pool: &SqlitePool) -> Result<Vec<u8>> {
+    use base64ct::{Base64Url, Encoding};
+    use rand::RngCore;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS registry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+
+    let mut fresh = [0u8; SALT_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut fresh);
+    // `OR IGNORE` keeps the existing salt, also when two openers race.
+    sqlx::query("INSERT OR IGNORE INTO registry_meta (key, value) VALUES (?1, ?2)")
+        .bind(SALT_META_KEY)
+        .bind(Base64Url::encode_string(&fresh))
+        .execute(pool)
+        .await?;
+
+    let row = sqlx::query("SELECT value FROM registry_meta WHERE key = ?1")
+        .bind(SALT_META_KEY)
+        .fetch_one(pool)
+        .await?;
+    let encoded: String = row.try_get("value").map_err(KernelError::Registry)?;
+    let salt = Base64Url::decode_vec(&encoded)
+        .map_err(|e| KernelError::Other(anyhow::anyhow!("registry KDF salt is corrupt: {e}")))?;
+    if salt.len() != SALT_LEN {
+        return Err(KernelError::Other(anyhow::anyhow!(
+            "registry KDF salt is corrupt: expected {SALT_LEN} bytes, found {}",
+            salt.len()
+        )));
+    }
+    Ok(salt)
 }
 
 fn row_to_module_record(row: sqlx::sqlite::SqliteRow) -> Result<ModuleRecord> {
@@ -489,6 +783,199 @@ mod encrypted_tests {
             matches!(err, KernelError::Serde(_)),
             "expected Serde error, got {err}"
         );
+    }
+
+    async fn raw_value(reg: &StateRegistry, key: &str) -> String {
+        sqlx::query("SELECT value FROM config WHERE key = ?1")
+            .bind(key)
+            .fetch_one(reg.pool())
+            .await
+            .unwrap()
+            .get("value")
+    }
+
+    async fn set_raw_value(reg: &StateRegistry, key: &str, value: &str) {
+        sqlx::query("UPDATE config SET value = ?1 WHERE key = ?2")
+            .bind(value)
+            .bind(key)
+            .execute(reg.pool())
+            .await
+            .unwrap();
+    }
+
+    /// What releases up to 0.3.x wrote: SHA-256(key) and no associated data.
+    fn legacy_encrypt(key_str: &str, plaintext: &str) -> String {
+        use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
+        use base64ct::{Base64Url, Encoding};
+        use sha2::{Digest, Sha256};
+
+        let cipher = aes_gcm::Aes256Gcm::new(&Sha256::digest(key_str.as_bytes()));
+        let nonce = aes_gcm::Aes256Gcm::generate_nonce(&mut OsRng);
+        let mut blob = nonce.to_vec();
+        blob.extend_from_slice(&cipher.encrypt(&nonce, plaintext.as_bytes()).unwrap());
+        Base64Url::encode_string(&blob)
+    }
+
+    #[tokio::test]
+    async fn empty_key_is_rejected() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        for key in ["", "   ", "\n\t"] {
+            let err = StateRegistry::open_encrypted(path, key).await.unwrap_err();
+            assert!(format!("{err}").contains("empty"), "{key:?}: {err}");
+        }
+        assert!(check_key("k").is_ok());
+    }
+
+    #[tokio::test]
+    async fn swapped_ciphertext_fails_to_decrypt() {
+        let tmp = NamedTempFile::new().unwrap();
+        let reg = StateRegistry::open_encrypted(tmp.path().to_str().unwrap(), "s3cr3t-key")
+            .await
+            .unwrap();
+        reg.set_config("test_api_url", &"https://test.example")
+            .await
+            .unwrap();
+        reg.set_config("prod_api_url", &"https://prod.example")
+            .await
+            .unwrap();
+
+        // Someone with write access to the file copies one value over another.
+        let test_value = raw_value(&reg, "test_api_url").await;
+        set_raw_value(&reg, "prod_api_url", &test_value).await;
+
+        let err = reg.get_config::<String>("prod_api_url").await.unwrap_err();
+        assert!(format!("{err}").contains("authentication failed"), "{err}");
+        // The untouched key still reads.
+        let v: String = reg.get_config("test_api_url").await.unwrap();
+        assert_eq!(v, "https://test.example");
+    }
+
+    #[tokio::test]
+    async fn wrong_key_fails_to_decrypt() {
+        let tmp = NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let reg = StateRegistry::open_encrypted(path, "right").await.unwrap();
+        reg.set_config("k", &1u8).await.unwrap();
+
+        let other = StateRegistry::open_encrypted(path, "wrong").await.unwrap();
+        assert!(other.get_config::<u8>("k").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn salt_is_random_per_file_and_stable_across_opens() {
+        async fn salt(reg: &StateRegistry) -> String {
+            sqlx::query("SELECT value FROM registry_meta WHERE key = ?1")
+                .bind(SALT_META_KEY)
+                .fetch_one(reg.pool())
+                .await
+                .unwrap()
+                .get("value")
+        }
+
+        let (a, b) = (NamedTempFile::new().unwrap(), NamedTempFile::new().unwrap());
+        let reg_a = StateRegistry::open_encrypted(a.path().to_str().unwrap(), "same-key")
+            .await
+            .unwrap();
+        let reg_b = StateRegistry::open_encrypted(b.path().to_str().unwrap(), "same-key")
+            .await
+            .unwrap();
+        let salt_a = salt(&reg_a).await;
+        assert_ne!(salt_a, salt(&reg_b).await, "each file gets its own salt");
+
+        // Same key string, different salt => different key: a value moved
+        // between files does not decrypt, even under the same config key.
+        reg_a.set_config("k", &"v").await.unwrap();
+        reg_b.set_config("k", &"other").await.unwrap();
+        set_raw_value(&reg_b, "k", &raw_value(&reg_a, "k").await).await;
+        assert!(reg_b.get_config::<String>("k").await.is_err());
+
+        let again = StateRegistry::open_encrypted(a.path().to_str().unwrap(), "same-key")
+            .await
+            .unwrap();
+        assert_eq!(salt(&again).await, salt_a);
+    }
+
+    #[tokio::test]
+    async fn legacy_rows_need_and_survive_migration() {
+        let tmp = NamedTempFile::new().unwrap();
+        let reg = StateRegistry::open_encrypted(tmp.path().to_str().unwrap(), "old-key")
+            .await
+            .unwrap();
+
+        // Rows as the old scheme left them, one written with another key, one
+        // plain-text row, and one current row.
+        reg.set_config("legacy_a", &0u8).await.unwrap();
+        reg.set_config("legacy_b", &0u8).await.unwrap();
+        reg.set_config("foreign", &0u8).await.unwrap();
+        reg.set_config("plain", &0u8).await.unwrap();
+        reg.set_config("current", &"now").await.unwrap();
+        set_raw_value(&reg, "legacy_a", &legacy_encrypt("old-key", "\"alpha\"")).await;
+        set_raw_value(&reg, "legacy_b", &legacy_encrypt("old-key", "42")).await;
+        set_raw_value(&reg, "foreign", &legacy_encrypt("another-key", "1")).await;
+        set_raw_value(&reg, "plain", "\"plain text\"").await;
+        let current_before = raw_value(&reg, "current").await;
+
+        // Not read transparently: a clear error that names the way out.
+        let err = reg.get_config::<String>("legacy_a").await.unwrap_err();
+        assert!(
+            format!("{err}").contains("migrate_legacy_encryption"),
+            "{err}"
+        );
+
+        let report = reg.migrate_legacy_encryption().await.unwrap();
+        assert_eq!(report.migrated, 2);
+        assert_eq!(
+            report.skipped,
+            vec!["foreign".to_string(), "plain".to_string()]
+        );
+
+        assert_eq!(reg.get_config::<String>("legacy_a").await.unwrap(), "alpha");
+        assert_eq!(reg.get_config::<u32>("legacy_b").await.unwrap(), 42);
+        assert!(raw_value(&reg, "legacy_a").await.starts_with(V2_PREFIX));
+        assert_eq!(raw_value(&reg, "current").await, current_before);
+        assert!(reg.get_config::<u8>("foreign").await.is_err());
+
+        // Idempotent.
+        let report = reg.migrate_legacy_encryption().await.unwrap();
+        assert_eq!(report.migrated, 0);
+
+        // A plain registry cannot migrate.
+        let plain = StateRegistry::in_memory().await.unwrap();
+        assert!(plain.migrate_legacy_encryption().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_encrypted_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.db");
+        let _reg = StateRegistry::open_encrypted(path.to_str().unwrap(), "key")
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // `key_from_env` reads process-wide state, so every case lives in this one
+    // test; nothing else in the crate touches the variable.
+    #[test]
+    fn key_from_env_rejects_missing_and_empty() {
+        std::env::remove_var("OXIDE_REGISTRY_KEY");
+        assert!(StateRegistry::key_from_env().is_err());
+
+        std::env::set_var("OXIDE_REGISTRY_KEY", "");
+        let err = StateRegistry::key_from_env().unwrap_err();
+        assert!(format!("{err}").contains("empty"), "{err}");
+
+        std::env::set_var("OXIDE_REGISTRY_KEY", "  ");
+        assert!(StateRegistry::key_from_env().is_err());
+
+        std::env::set_var("OXIDE_REGISTRY_KEY", "real-key");
+        assert_eq!(StateRegistry::key_from_env().unwrap(), "real-key");
+        std::env::remove_var("OXIDE_REGISTRY_KEY");
     }
 }
 

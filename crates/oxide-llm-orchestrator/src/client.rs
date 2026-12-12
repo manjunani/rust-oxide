@@ -1,6 +1,6 @@
 //! Chat-completion client trait + concrete implementations.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -183,6 +183,32 @@ pub struct Usage {
 /// the assistant message as it streams in (typically a few tokens).
 pub type CompletionStream = std::pin::Pin<Box<dyn futures::Stream<Item = Result<String>> + Send>>;
 
+/// Shared slot a streaming client fills with the provider-reported
+/// [`Usage`] once the stream has delivered it (normally in the last chunk).
+/// Stays empty when the provider does not report usage for streams.
+#[derive(Debug, Clone, Default)]
+pub struct UsageHandle(Arc<Mutex<Option<Usage>>>);
+
+impl UsageHandle {
+    /// The reported usage, if it has arrived.
+    pub fn get(&self) -> Option<Usage> {
+        *self.0.lock().unwrap()
+    }
+
+    /// Record the provider-reported usage.
+    pub fn set(&self, usage: Usage) {
+        *self.0.lock().unwrap() = Some(usage);
+    }
+}
+
+/// A [`CompletionStream`] plus the [`UsageHandle`] that receives its usage.
+pub struct MeteredStream {
+    /// The content chunks.
+    pub stream: CompletionStream,
+    /// Filled by the client when the provider reports usage for the stream.
+    pub usage: UsageHandle,
+}
+
 /// LLM client abstraction.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
@@ -199,6 +225,20 @@ pub trait LlmClient: Send + Sync {
         let response = self.complete(request).await?;
         let stream = futures::stream::once(async move { Ok(response.content) });
         Ok(Box::pin(stream))
+    }
+
+    /// Like [`Self::complete_stream`], and also hands back a [`UsageHandle`]
+    /// so callers such as [`BudgetGuard`](crate::budget::BudgetGuard) can
+    /// count what the stream cost.
+    ///
+    /// The default implementation wraps [`Self::complete_stream`] and leaves
+    /// the handle empty; callers must then estimate usage themselves.
+    /// Clients that can get usage from the provider override this.
+    async fn complete_stream_metered(&self, request: ChatRequest) -> Result<MeteredStream> {
+        Ok(MeteredStream {
+            stream: self.complete_stream(request).await?,
+            usage: UsageHandle::default(),
+        })
     }
 }
 
@@ -364,14 +404,38 @@ impl LlmClient for OpenAiClient {
     }
 
     async fn complete_stream(&self, request: ChatRequest) -> Result<CompletionStream> {
+        self.open_stream(request, None).await
+    }
+
+    /// Asks the provider for usage in the final chunk
+    /// (`stream_options.include_usage`) and stores it in the handle.
+    async fn complete_stream_metered(&self, request: ChatRequest) -> Result<MeteredStream> {
+        let usage = UsageHandle::default();
+        let stream = self.open_stream(request, Some(usage.clone())).await?;
+        Ok(MeteredStream { stream, usage })
+    }
+}
+
+impl OpenAiClient {
+    /// Open an SSE stream. With `usage` set, request a final usage chunk and
+    /// record it there.
+    async fn open_stream(
+        &self,
+        request: ChatRequest,
+        usage: Option<UsageHandle>,
+    ) -> Result<CompletionStream> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut builder = self.http.post(&url).json(&serde_json::json!({
+        let mut body = serde_json::json!({
             "model": request.model,
             "messages": request.messages,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "stream": true,
-        }));
+        });
+        if usage.is_some() {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        let mut builder = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);
         }
@@ -390,8 +454,8 @@ impl LlmClient for OpenAiClient {
         // step, and yield one `delta.content` string per emit. Malformed
         // events are silently skipped — provider quirks shouldn't tear
         // down the stream.
-        let state = (resp.bytes_stream(), String::new());
-        let stream = futures::stream::unfold(state, |(mut bytes, mut buffer)| async move {
+        let state = (resp.bytes_stream(), String::new(), usage);
+        let stream = futures::stream::unfold(state, |(mut bytes, mut buffer, usage)| async move {
             loop {
                 if let Some(event) = take_event(&mut buffer) {
                     for line in event.lines() {
@@ -406,6 +470,9 @@ impl LlmClient for OpenAiClient {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
+                        if let (Some(slot), Some(reported)) = (&usage, usage_from_chunk(&value)) {
+                            slot.set(reported);
+                        }
                         if let Some(content) = value
                             .get("choices")
                             .and_then(|c| c.get(0))
@@ -414,7 +481,7 @@ impl LlmClient for OpenAiClient {
                             .and_then(|c| c.as_str())
                         {
                             if !content.is_empty() {
-                                return Some((Ok(content.to_string()), (bytes, buffer)));
+                                return Some((Ok(content.to_string()), (bytes, buffer, usage)));
                             }
                         }
                     }
@@ -424,7 +491,7 @@ impl LlmClient for OpenAiClient {
                 match bytes.next().await {
                     Some(Ok(b)) => buffer.push_str(&String::from_utf8_lossy(b.as_ref())),
                     Some(Err(e)) => {
-                        return Some((Err(LlmError::Http(e)), (bytes, buffer)));
+                        return Some((Err(LlmError::Http(e)), (bytes, buffer, usage)));
                     }
                     None => return None,
                 }
@@ -432,6 +499,25 @@ impl LlmClient for OpenAiClient {
         });
         Ok(Box::pin(stream))
     }
+}
+
+/// Read the `usage` object of a streaming chunk, if it has one.
+fn usage_from_chunk(chunk: &serde_json::Value) -> Option<Usage> {
+    let usage = chunk.get("usage")?;
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    let prompt_tokens = count("prompt_tokens")?;
+    let completion_tokens = count("completion_tokens")?;
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: count("total_tokens")
+            .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
+    })
 }
 
 fn take_event(buffer: &mut String) -> Option<String> {
@@ -546,6 +632,27 @@ mod tests {
         let second = super::take_event(&mut buf).unwrap();
         assert!(second.contains("data: b"));
         assert!(super::take_event(&mut buf).is_none());
+    }
+
+    #[test]
+    fn reads_usage_from_final_stream_chunk() {
+        let last = serde_json::json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
+        });
+        let usage = super::usage_from_chunk(&last).unwrap();
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_tokens
+            ),
+            (12, 30, 42)
+        );
+        // Ordinary chunks carry `usage: null` or no usage at all.
+        let delta = serde_json::json!({"choices": [{"delta": {"content": "hi"}}], "usage": null});
+        assert!(super::usage_from_chunk(&delta).is_none());
+        assert!(super::usage_from_chunk(&serde_json::json!({"choices": []})).is_none());
     }
 
     #[tokio::test]

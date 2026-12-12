@@ -7,11 +7,13 @@
 
 use std::fmt::Write;
 
+use crate::emit::safe::{self, doc_lines, md_code, rust_str};
 use crate::ir::{ApiKind, ApiSpec, Operation, Param, ParamLocation, StreamingMode};
 use crate::parsers::naming::pascal_ident;
 
 /// Render the full `main.rs` contents.
 pub fn render(spec: &ApiSpec) -> String {
+    let spec = &safe::harden(spec);
     let mut out = String::new();
     let bin_name = format!("{}-cli", spec.name.replace('_', "-"));
 
@@ -31,10 +33,10 @@ pub fn render(spec: &ApiSpec) -> String {
 
     writeln!(
         out,
-        "#[derive(Parser, Debug)]\n#[command(name = \"{bin}\", about = \"{about}\", version = \"{version}\")]\nstruct Cli {{",
-        bin = bin_name,
-        about = escape(&spec.display_name),
-        version = spec.version,
+        "#[derive(Parser, Debug)]\n#[command(name = {bin}, about = {about}, version = {version})]\nstruct Cli {{",
+        bin = rust_str(&bin_name),
+        about = rust_str(&spec.display_name),
+        version = rust_str(&spec.version),
     )
     .unwrap();
     writeln!(out, "    /// Override the API base URL. Falls back to the default baked into the generated client.").unwrap();
@@ -77,7 +79,7 @@ fn render_command_enum(out: &mut String, spec: &ApiSpec) {
     writeln!(out, "enum Command {{").unwrap();
     for op in &spec.operations {
         if let Some(desc) = &op.description {
-            for line in desc.lines() {
+            for line in doc_lines(desc) {
                 writeln!(out, "    /// {line}").unwrap();
             }
         }
@@ -94,7 +96,7 @@ fn render_command_enum(out: &mut String, spec: &ApiSpec) {
 
 fn render_arg(out: &mut String, p: &Param) {
     if let Some(desc) = &p.description {
-        for line in desc.lines() {
+        for line in doc_lines(desc) {
             writeln!(out, "        /// {line}").unwrap();
         }
     }
@@ -113,7 +115,12 @@ fn render_arg(out: &mut String, p: &Param) {
         }
     };
     if !is_simple {
-        writeln!(out, "        /// JSON-encoded `{}` value.", p.rust_type).unwrap();
+        writeln!(
+            out,
+            "        /// JSON-encoded `{}` value.",
+            md_code(&p.rust_type)
+        )
+        .unwrap();
     }
     writeln!(out, "        #[arg(long)]").unwrap();
     writeln!(out, "        {}: {},", p.name, ty).unwrap();
@@ -233,10 +240,6 @@ fn is_simple(ty: &str) -> bool {
             | "f64"
             | "bool"
     )
-}
-
-fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[allow(dead_code)]
