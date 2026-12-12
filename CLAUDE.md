@@ -73,7 +73,7 @@ Selector hierarchy (semantic first): `Selector::Role{role,name}` → `Text` → 
 
 ### oxide-mirror — event-sourced mirror
 
-Four SQLite tables: `mirror_resources`, `mirror_events` (append-only audit log), `mirror_records` (materialised state), `mirror_cursors` (per-source resume points). `Syncer` (`sync.rs`) paginates `SyncSource::pull(cursor)`, applies through a `ConflictStrategy` (`LastWriteWins`, `HighestConfidence`, `KeepLocal`, `MergeJson`), advances cursors. `MirrorStore::query(sql)` accepts only `SELECT`/`WITH`/`PRAGMA`.
+Four SQLite tables: `mirror_resources`, `mirror_events` (append-only audit log), `mirror_records` (materialised state), `mirror_cursors` (per-source resume points). `Syncer` (`sync.rs`) paginates `SyncSource::pull(cursor)`, applies through a `ConflictStrategy` (`LastWriteWins`, `HighestConfidence`, `KeepLocal`, `MergeJson`), advances cursors. `MirrorStore::query(sql)` accepts one `SELECT`/`WITH`/allow-listed `PRAGMA` statement and runs it with `PRAGMA query_only = ON`.
 
 `MirrorModule` bus methods: `sync`, `query`, `get_record`, `list_records`, `resources`, `counts`.
 

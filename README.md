@@ -246,7 +246,7 @@ Persistent SQLite store that pulls deltas from API sources, resolves conflicts, 
 | Store | `store.rs` | `MirrorStore` (sqlx + SQLite). Tables: `mirror_resources`, `mirror_events` (append-only audit log), `mirror_records` (materialised state), `mirror_cursors` (per-source-per-resource resume points). |
 | Conflict | `conflict.rs` | `ConflictStrategy` trait + `LastWriteWins`, `HighestConfidence`, `KeepLocal`, `MergeJson` (deep JSON merge). |
 | Sync | `sync.rs` | `Syncer` orchestrator: paginates the source, applies through chosen strategy, advances cursors per-resource + global. Returns `SyncReport { pulled, applied, skipped, final_cursor, per_resource }`. |
-| Query | `store.rs` | `MirrorStore::query(sql)` — accepts `SELECT` / `WITH` / `PRAGMA` only, rejects multi-statement input. Returns `Vec<serde_json::Map>` with proper SQLite-type → JSON mapping (handles computed columns with no declared type). |
+| Query | `store.rs` | `MirrorStore::query(sql)` — accepts one `SELECT` / `WITH` / read-only `PRAGMA` statement and runs it with `PRAGMA query_only = ON`, so SQLite refuses writes. Returns `Vec<serde_json::Map>` with proper SQLite-type → JSON mapping (handles computed columns with no declared type). |
 | Kernel | `kernel.rs` | `MirrorModule` implements `oxide_k::module::Module`. Bus methods: `sync`, `query`, `get_record`, `list_records`, `resources`, `counts`. Emits `Event::Custom { kind: "<method>.{ok,err}" }`. |
 
 ### Bus methods

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security — `MirrorStore::query` is now read-only (2026-12-12)
+
+- Before, `query` checked only the first word of the SQL, so `WITH x AS (SELECT 1) DELETE FROM ...`
+  and `PRAGMA user_version = 99` ran. This was finding S-05 in `BACKLOG.md`.
+- `query` now runs the statement on a connection with `PRAGMA query_only = ON`, so SQLite refuses any write.
+  The pool clears the flag each time it hands out a connection.
+- **Behaviour change:** only PRAGMAs on a short read-only list are accepted (`table_info`, `table_xinfo`,
+  `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`, `database_list`, `user_version`,
+  `schema_version`, `page_count`, `page_size`, `freelist_count`, `compile_options`). A PRAGMA with `=` is refused.
+  Other PRAGMAs return `MirrorError::QueryNotReadOnly`; use `MirrorStore::pool()` for those.
+
 ### Security — dependency bump clears all `cargo audit` advisories (2026-12-12)
 
 - `cargo update` across the workspace, plus three major bumps needed for patched versions:

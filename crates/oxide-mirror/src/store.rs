@@ -79,10 +79,7 @@ impl MirrorStore {
         let options = SqliteConnectOptions::new()
             .in_memory(true)
             .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
+        let pool = pool_options(1).connect_with(options).await?;
         let (tx, _) = tokio::sync::broadcast::channel(1024);
         let store = Self { pool, tx };
         store.migrate().await?;
@@ -94,10 +91,7 @@ impl MirrorStore {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await?;
+        let pool = pool_options(5).connect_with(options).await?;
         let (tx, _) = tokio::sync::broadcast::channel(1024);
         let store = Self { pool, tx };
         store.migrate().await?;
@@ -526,9 +520,19 @@ impl MirrorStore {
 
     /// Run a read-only SQL query and return the rows as JSON objects.
     ///
-    /// The query must start with `SELECT`, `WITH`, or `PRAGMA` (case-
-    /// insensitive). Multi-statement input is rejected. Use [`Self::pool`]
-    /// directly for admin tasks.
+    /// Three checks apply, in this order:
+    ///
+    /// 1. The query must start with `SELECT`, `WITH`, or `PRAGMA` (case-
+    ///    insensitive) and must be a single statement.
+    /// 2. A `PRAGMA` must be one of a short list that only reads (for example
+    ///    `table_info`, `index_list`, `user_version`) and must not assign a
+    ///    value.
+    /// 3. The statement runs on a connection with `PRAGMA query_only = ON`,
+    ///    so SQLite itself refuses any write. This is the check that stops
+    ///    `WITH ... DELETE`, `WITH ... INSERT` and similar statements that
+    ///    pass check 1.
+    ///
+    /// Use [`Self::pool`] directly for admin tasks.
     pub async fn query(&self, sql: &str) -> Result<Vec<serde_json::Map<String, Value>>> {
         let trimmed = sql.trim();
         let head = trimmed
@@ -536,17 +540,17 @@ impl MirrorStore {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
+        // `PRAGMA(...)` and `PRAGMA;` are not valid SQL, so a plain token
+        // match is enough here.
         let allowed = matches!(head.as_str(), "SELECT" | "WITH" | "PRAGMA");
         if !allowed {
             return Err(MirrorError::QueryNotReadOnly(format!(
                 "first token `{head}` is not SELECT / WITH / PRAGMA"
             )));
         }
-        if trimmed.contains(';') && !trimmed.trim_end_matches(';').contains(';') {
-            // Allow a single trailing semicolon, but reject multi-statement
-            // input. (We over-approximate: any non-terminal `;` triggers.)
-        }
-        // Reject anything that contains a `;` followed by more SQL.
+        // Allow a single trailing semicolon, but reject anything that has a
+        // `;` followed by more SQL. (Over-approximate: a `;` inside a string
+        // literal also triggers.)
         if let Some(idx) = trimmed.find(';') {
             let rest = trimmed[idx + 1..].trim();
             if !rest.is_empty() {
@@ -555,13 +559,38 @@ impl MirrorStore {
                 ));
             }
         }
+        if head == "PRAGMA" {
+            check_pragma_is_read_only(trimmed)?;
+        }
 
-        // sqlx 0.9 only takes `&'static str` unwrapped; this string is caller-supplied by
-        // design. NOTE: the first-token filter above does not make it read-only
-        // (`WITH ... DELETE` and `PRAGMA x = y` pass). Tracked in BACKLOG.md, S-05.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(trimmed))
-            .fetch_all(&self.pool)
+        // Hold one connection for the whole call so that `query_only` and the
+        // caller's statement run on the same connection.
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&mut *conn)
             .await?;
+        // sqlx 0.9 only takes `&'static str` unwrapped; this string is
+        // caller-supplied by design and is constrained by the checks above.
+        let result = sqlx::query(sqlx::AssertSqlSafe(trimmed))
+            .fetch_all(&mut *conn)
+            .await;
+        // Best effort. If this call is cancelled before this line, the
+        // pool's `before_acquire` hook clears the flag on the next checkout.
+        let reset = sqlx::query("PRAGMA query_only = OFF")
+            .execute(&mut *conn)
+            .await;
+
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(e)) if e.message().contains("readonly") => {
+                return Err(MirrorError::QueryNotReadOnly(format!(
+                    "statement tried to write: {}",
+                    e.message()
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        reset?;
         rows.iter().map(row_to_json).collect()
     }
 
@@ -576,6 +605,82 @@ impl MirrorStore {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Pool options shared by every store.
+///
+/// [`MirrorStore::query`] turns `PRAGMA query_only` on for the connection it
+/// uses. The hook below turns it off again every time a connection is handed
+/// out, so a cancelled `query` call cannot leave a connection that refuses
+/// writes.
+fn pool_options(max_connections: u32) -> SqlitePoolOptions {
+    SqlitePoolOptions::new()
+        .max_connections(max_connections)
+        .before_acquire(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("PRAGMA query_only = OFF")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(true)
+            })
+        })
+}
+
+/// PRAGMAs that only read, and take no argument.
+const READ_PRAGMAS_NO_ARG: &[&str] = &[
+    "compile_options",
+    "database_list",
+    "freelist_count",
+    "page_count",
+    "page_size",
+    "schema_version",
+    "table_list",
+    "user_version",
+];
+
+/// PRAGMAs that only read, and take the name of a table or index.
+const READ_PRAGMAS_WITH_ARG: &[&str] = &[
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "table_info",
+    "table_xinfo",
+];
+
+/// Accept only PRAGMAs that read. Many PRAGMAs change connection or database
+/// state (`journal_mode`, `foreign_keys`, `writable_schema`, `user_version = n`)
+/// and `PRAGMA query_only` does not stop them, so they are refused by name.
+fn check_pragma_is_read_only(sql: &str) -> Result<()> {
+    let reject = |why: String| Err(MirrorError::QueryNotReadOnly(why));
+    let body = sql["PRAGMA".len()..].trim().trim_end_matches(';').trim();
+    if body.contains('=') {
+        return reject("PRAGMA with `=` sets a value".into());
+    }
+    let (name, arg) = match body.split_once('(') {
+        Some((name, rest)) => match rest.trim_end().strip_suffix(')') {
+            Some(arg) => (name.trim(), Some(arg.trim())),
+            None => return reject("malformed PRAGMA".into()),
+        },
+        None => (body, None),
+    };
+    // Drop an optional schema prefix such as `main.`.
+    let name = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+    let ok = match arg {
+        None => READ_PRAGMAS_NO_ARG.contains(&name.as_str()),
+        Some(arg) => {
+            READ_PRAGMAS_WITH_ARG.contains(&name.as_str())
+                && !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '"' | '\'' | '.'))
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        reject(format!("PRAGMA `{name}` is not on the read-only list"))
+    }
+}
 
 fn row_to_mirrored_record(
     row: &SqliteRow,
@@ -803,6 +908,115 @@ mod tests {
         let store = MirrorStore::in_memory().await.unwrap();
         let err = store.query("DROP TABLE mirror_records").await.unwrap_err();
         assert!(matches!(err, MirrorError::QueryNotReadOnly(_)));
+    }
+
+    #[tokio::test]
+    async fn query_rejects_writes_hidden_behind_with() {
+        let store = MirrorStore::in_memory().await.unwrap();
+        store
+            .apply_delta(
+                &upsert("pets", "1", json!({"name": "Rex"}), "a"),
+                &LastWriteWins,
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "WITH x AS (SELECT 1) DELETE FROM mirror_records",
+            "WITH x AS (SELECT 1) UPDATE mirror_records SET payload = '{}'",
+            "WITH x AS (SELECT 1) INSERT INTO mirror_cursors SELECT * FROM mirror_cursors",
+            "with x as (select 1) delete from mirror_events",
+        ] {
+            let err = store.query(sql).await.unwrap_err();
+            assert!(
+                matches!(err, MirrorError::QueryNotReadOnly(_)),
+                "{sql}: {err:?}"
+            );
+        }
+        assert!(store.get_record("pets", "1").await.unwrap().is_some());
+        assert_eq!(store.event_count("pets").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn query_rejects_pragmas_that_change_state() {
+        let store = MirrorStore::in_memory().await.unwrap();
+        for sql in [
+            "PRAGMA user_version = 99",
+            "PRAGMA user_version(99)",
+            "PRAGMA writable_schema = ON",
+            "PRAGMA journal_mode(DELETE)",
+            "PRAGMA foreign_keys",
+            "PRAGMA query_only = OFF",
+            "PRAGMA main.user_version = 7;",
+            "PRAGMA table_info(mirror_records); DROP TABLE mirror_records",
+            "PRAGMA table_info(",
+        ] {
+            let err = store.query(sql).await.unwrap_err();
+            assert!(
+                matches!(err, MirrorError::QueryNotReadOnly(_)),
+                "{sql}: {err:?}"
+            );
+        }
+        let rows = store.query("PRAGMA user_version").await.unwrap();
+        assert_ne!(rows[0]["user_version"], json!(99));
+    }
+
+    #[tokio::test]
+    async fn query_allows_read_pragmas() {
+        let store = MirrorStore::in_memory().await.unwrap();
+        let cols = store
+            .query("PRAGMA table_info(mirror_records);")
+            .await
+            .unwrap();
+        assert!(!cols.is_empty());
+        store.query("pragma main.table_list").await.unwrap();
+        store
+            .query("PRAGMA index_list('mirror_records')")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn store_still_writes_after_query() {
+        // `query` flips `query_only` on a pooled connection. With one
+        // connection in the pool, a leak would break the next write.
+        let store = MirrorStore::in_memory().await.unwrap();
+        store.query("SELECT 1").await.unwrap();
+        store
+            .query("WITH x AS (SELECT 1) DELETE FROM mirror_records")
+            .await
+            .unwrap_err();
+        store
+            .query("SELECT * FROM no_such_table")
+            .await
+            .unwrap_err();
+        store
+            .apply_delta(
+                &upsert("pets", "1", json!({"name": "Rex"}), "a"),
+                &LastWriteWins,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_record("pets", "1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn query_only_flag_is_cleared_on_checkout() {
+        // Simulates a `query` call cancelled after it set the flag.
+        let store = MirrorStore::in_memory().await.unwrap();
+        {
+            let mut conn = store.pool().acquire().await.unwrap();
+            sqlx::query("PRAGMA query_only = ON")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        store
+            .apply_delta(
+                &upsert("pets", "1", json!({"name": "Rex"}), "a"),
+                &LastWriteWins,
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
