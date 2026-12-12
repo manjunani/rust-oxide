@@ -9,25 +9,33 @@ The focus now is depth, not new features: make what exists true, safe and proven
 
 | Id | Item | Effort |
 |----|------|--------|
-| H-01 | Get CI green on `main` again (check, clippy, test and audit jobs have failed since 2026-05-22) | S-M |
-| H-02 | Close the Dependabot PRs made obsolete by the 2026-12-12 dependency bump; review the remaining major bumps (axum, scraper, chromiumoxide, thiserror, rand, rcgen, tokio-tungstenite, GitHub Actions) | S |
-| H-04 | CI job that builds and tests with feature flags on (`wasmtime-runtime`, `encrypted`, `libp2p`, `tls`, `persist`, `sse`, `websocket`, `chromium`); today CI only builds default features | S |
+| H-02 | Close the Dependabot PRs made obsolete by the 2026-12-12 dependency bump; review the remaining major bumps (axum, scraper, chromiumoxide, thiserror, rand, rcgen, tokio-tungstenite) | S |
 | H-05 | wasmtime is pinned to 48.0.x because 51 needs rustc 1.97; move up when the toolchain allows | S |
-| H-03 | Release workflow: drop `--no-verify`, fail the job on a real publish error (skip only "already published") | S |
+| H-06 | crates.io trusted publishing instead of the long-lived `CRATES_IO_TOKEN` | S |
+| H-07 | `tests/frame_and_spa.rs` in `oxide-browser-sh` does not compile with `--features live-browser` (calls `launch_headless` and `.frame`, which do not exist) | S |
+| H-08 | `cargo doc` with `-D warnings` fails on a few intra-doc links (`oxide-mcp-server/src/lib.rs`, `oxide-mesh/src/crdt.rs`) | S |
 
-## 2. Security gaps (docs now state these; the code still has them)
+Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags).
+
+## 2. Security: what is left
+
+The 2026-12-12 hardening batch fixed the four high findings and most medium findings of the independent review in [`docs/reviews/2026-12-12-fit-review.md`](./docs/reviews/2026-12-12-fit-review.md); see `CHANGELOG.md`. Finding ids below are the review's ids. What is still open:
 
 | Id | Item | Crate | Effort |
 |----|------|-------|--------|
-| S-01 | Derive the registry key with a salted KDF (Argon2 or HKDF) instead of plain SHA-256 | `oxide-k` | S |
-| S-02 | Encrypt module metadata and the XAI log, or document why not | `oxide-k` | M |
-| S-03 | Make capability checks the default on the bus; unguarded publish becomes an explicit opt-out | `oxide-k` | M |
-| S-04 | `CliTool`: environment allowlist and working-directory restriction; document that there is no OS sandbox | `oxide-mcp-server` | M |
-| S-06 | A hostile spec can inject Rust code and Cargo dependencies into the generated crate: escape every spec string, validate the version, add hostile-spec tests | `oxide-gen` | M |
-| S-07 | SSE and WebSocket transports have no authentication and no Origin check | `oxide-mcp-server` | S-M |
-| S-08 | The TLS bus bridge publishes whatever a connected client sends, and the TLS helper does not ask for a client certificate although the docs say it can | `oxide-mesh` | S-M |
+| S-20 | Make the guarded bus the default: the bundled modules call plain `emit_event`, so on a guarded bus their replies are dropped. Give each module a token, then flip `Kernel::in_memory()` | all `*Module`s | M |
+| S-21 | Bus delivery is broadcast: every subscriber reads every message. Add per-module routing | `oxide-k` | M |
+| S-22 | Encrypt module metadata and the XAI log (today documented as plain text) | `oxide-k` | M |
+| S-23 | Bundled modules should echo `correlation_id` so `BusTool` can stop serialising calls and a late reply can never be taken for the next call | all `*Module`s | S |
+| S-24 | Bind the mesh peer id to the mTLS client certificate; add handshake and idle timeouts and a connection limit | `oxide-mesh` | S-M |
+| S-25 | LLM healing: send the accessibility tree instead of raw HTML, check that the healed selector resolves to an element of the same role, never heal password fields | `oxide-browser-sh`, `oxide-llm-orchestrator` | M |
+| S-26 | Browser `navigate`: block private and link-local hosts and check redirects | `oxide-browser-sh` | S-M |
+| S-27 | MCP network transports: `Host` header check (DNS rebinding) and TLS | `oxide-mcp-server` | S |
+| S-28 | `CliTool` flag names: generated CLIs use kebab-case (`--pet-id`) but the tool sends the schema key as is (`--pet_id`); confirm against a generated binary and fix | `oxide-mcp-server`, `oxide-gen` | S |
+| S-29 | `oxide-gen`: two spec names that sanitise to the same identifier give a crate that does not compile; `SKILL.md` text from the spec is still read by agents (prompt injection through wording) | `oxide-gen` | S |
+| S-30 | WASM calls are synchronous; offer an async entry point so a long guest call cannot block a runtime thread | `oxide-k` | S |
 
-S-06 to S-08 are high findings of the independent review in [`docs/reviews/2026-12-12-fit-review.md`](./docs/reviews/2026-12-12-fit-review.md), which also lists 13 medium and low findings and a keep / freeze / cut proposal per crate. That proposal is not decided yet. S-05 (`MirrorStore::query` was not read-only) from the same review is fixed.
+The review's keep / freeze / cut proposal per crate is not decided yet.
 
 ## 3. Proof on real inputs
 

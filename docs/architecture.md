@@ -77,7 +77,7 @@ flowchart TD
         K3[oxide-graph<br/>in-memory property graph]:::l1
     end
 
-    subgraph L2["Layer 2 — WASM Plugins (sandboxed)"]
+    subgraph L2["Layer 2 — WASM Plugins (fuel and memory limits)"]
         direction LR
         W1[oxide-compress<br/>JSON prune · HTML strip · chunk]:::l2
         W2[wasmtime executor<br/>oxide-k::wasm_exec]:::l2

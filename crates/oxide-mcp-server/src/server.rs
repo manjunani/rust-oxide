@@ -165,19 +165,47 @@ impl McpServer {
 
     /// Serve over HTTP / Server-Sent Events. Requires the `sse` feature.
     ///
-    /// `addr` is any string accepted by [`tokio::net::TcpListener::bind`],
-    /// e.g. `"127.0.0.1:3001"`.
+    /// `addr` must be a loopback address, e.g. `"127.0.0.1:3001"`; requests
+    /// with a non-loopback `Origin` header are refused. Use
+    /// [`McpServer::run_sse_with`] to change either rule or to require a
+    /// bearer token.
     #[cfg(feature = "sse")]
     pub async fn run_sse(self: std::sync::Arc<Self>, addr: &str) -> Result<()> {
         crate::transports::run_sse(self, addr).await
     }
 
+    /// Serve over HTTP / Server-Sent Events with explicit access rules
+    /// (allowed origins, bearer token, non-loopback bind). Requires the
+    /// `sse` feature.
+    #[cfg(feature = "sse")]
+    pub async fn run_sse_with(
+        self: std::sync::Arc<Self>,
+        addr: &str,
+        options: crate::transports::TransportOptions,
+    ) -> Result<()> {
+        crate::transports::run_sse_with(self, addr, options).await
+    }
+
     /// Serve over WebSocket. Requires the `websocket` feature.
     ///
-    /// `addr` is any string accepted by [`tokio::net::TcpListener::bind`].
+    /// `addr` must be a loopback address, e.g. `"127.0.0.1:3002"`; requests
+    /// with a non-loopback `Origin` header are refused. Use
+    /// [`McpServer::run_websocket_with`] to change either rule or to require
+    /// a bearer token.
     #[cfg(feature = "websocket")]
     pub async fn run_websocket(self: std::sync::Arc<Self>, addr: &str) -> Result<()> {
         crate::transports::run_websocket(self, addr).await
+    }
+
+    /// Serve over WebSocket with explicit access rules (allowed origins,
+    /// bearer token, non-loopback bind). Requires the `websocket` feature.
+    #[cfg(feature = "websocket")]
+    pub async fn run_websocket_with(
+        self: std::sync::Arc<Self>,
+        addr: &str,
+        options: crate::transports::TransportOptions,
+    ) -> Result<()> {
+        crate::transports::run_websocket_with(self, addr, options).await
     }
 
     /// Synchronous entry point used by the stdio loop in `main.rs`.

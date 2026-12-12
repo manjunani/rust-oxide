@@ -1,13 +1,35 @@
 //! Tool abstraction + the two built-in flavours (CLI subprocess + kernel bus).
+//!
+//! # Security notes
+//!
+//! **There is no OS sandbox.** A [`CliTool`] runs its program as a normal
+//! child process with the same user, file-system and network access as the
+//! server. What this module does limit:
+//!
+//! * no shell is used; arguments are passed as an argument vector;
+//! * only argument keys declared in the tool's input schema become flags,
+//!   and each is sent as one `--key=value` element so a value can never be
+//!   read as another option;
+//! * the child starts from an empty environment plus a short allow-list
+//!   ([`CliTool::DEFAULT_ENV_ALLOWLIST`]) and whatever the embedder adds with
+//!   [`CliTool::with_env`] / [`CliTool::inherit_env`];
+//! * the child is killed when the timeout fires (the direct child only, not
+//!   processes it started itself);
+//! * captured stdout and stderr are capped.
+//!
+//! [`ToolRegistry::load_dir`] registers programs found under a directory, so
+//! calling it means "I trust this folder enough to run code from it".
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use oxide_k::bus::{Command, Event, Message, MessageBus};
+use oxide_k::bus::{Command, Envelope, Event, Message, MessageBus};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 use tokio::time::timeout;
 
@@ -70,16 +92,34 @@ pub trait Tool: Send + Sync {
 /// MCP tool backed by a CLI subprocess (typically an `oxide-gen` generated
 /// binary).
 ///
-/// `invoke` spawns `command [args...] [extra_args_from_call]`. If
-/// `flag_map_arguments` is true, every key in the `arguments` object becomes
-/// `--key value` on the command line (booleans yield bare flags). Otherwise
-/// the raw `arguments` JSON is forwarded on stdin.
+/// `invoke` spawns `command [args...] [flags_from_call]`.
+///
+/// In flag mode (the default) the `arguments` object is turned into flags:
+///
+/// * a key must be declared in the descriptor's `inputSchema.properties`
+///   and contain only ASCII letters, digits, `_` and `-` (not starting with
+///   `-`); any other key fails the call before the program is started;
+/// * a string, number, array or object becomes one `--key=value` element.
+///   Because the value is glued to its flag, a value such as `--base-url`
+///   stays a value. The program must accept the `--key=value` form (clap
+///   and `getopt_long` do);
+/// * `true` becomes a bare `--key`; `false` and `null` send nothing.
+///
+/// With [`CliTool::arguments_on_stdin`] the raw `arguments` JSON is written
+/// to the child's stdin instead and no flags are built.
+///
+/// The child process is not sandboxed; see the [module docs](self) for what
+/// is and is not restricted.
 pub struct CliTool {
     descriptor: ToolDescriptor,
     command: String,
     base_args: Vec<String>,
     flag_map_arguments: bool,
     timeout: Duration,
+    env: Vec<(String, String)>,
+    inherit_env: Vec<String>,
+    working_dir: Option<PathBuf>,
+    max_output_bytes: usize,
 }
 
 impl CliTool {
@@ -95,7 +135,59 @@ impl CliTool {
             base_args,
             flag_map_arguments: true,
             timeout: Duration::from_secs(60),
+            env: Vec::new(),
+            inherit_env: Vec::new(),
+            working_dir: None,
+            max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
         }
+    }
+
+    /// Environment variables copied from the server's environment into the
+    /// child. Everything else is dropped unless added with
+    /// [`CliTool::with_env`] or [`CliTool::inherit_env`].
+    pub const DEFAULT_ENV_ALLOWLIST: &'static [&'static str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TMPDIR",
+        "SYSTEMROOT",
+    ];
+
+    /// Default cap, in bytes, on captured stdout and on captured stderr.
+    pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+    /// Set an environment variable for the child to a fixed value.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Pass one more variable from the server's environment through to the
+    /// child (for example an API token the program needs).
+    #[must_use]
+    pub fn inherit_env(mut self, key: impl Into<String>) -> Self {
+        self.inherit_env.push(key.into());
+        self
+    }
+
+    /// Run the child in `dir` instead of the server's working directory.
+    #[must_use]
+    pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
+    /// Override the cap on captured stdout / stderr. A call whose stdout
+    /// goes over the cap fails; stderr is cut at the cap.
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max: usize) -> Self {
+        self.max_output_bytes = max;
+        self
     }
 
     /// Tell the tool to send `arguments` as a JSON document on stdin instead
@@ -112,6 +204,101 @@ impl CliTool {
         self.timeout = t;
         self
     }
+
+    fn fail(&self, message: impl Into<String>) -> McpError {
+        McpError::ToolFailed {
+            tool: self.descriptor.name.clone(),
+            message: message.into(),
+        }
+    }
+
+    /// Turn the call's `arguments` into command-line flags (flag mode).
+    fn flag_args(&self, arguments: &serde_json::Value) -> Result<Vec<String>> {
+        let map = match arguments {
+            serde_json::Value::Null => return Ok(Vec::new()),
+            serde_json::Value::Object(map) => map,
+            _ => return Err(self.fail("arguments must be a JSON object")),
+        };
+        let mut out = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            if !self.descriptor.input_schema.properties.contains_key(k) {
+                return Err(self.fail(format!(
+                    "argument `{k}` is not declared in the tool's input schema"
+                )));
+            }
+            if !is_safe_flag_name(k) {
+                return Err(self.fail(format!("argument name `{k}` cannot be used as a flag")));
+            }
+            match v {
+                serde_json::Value::Null | serde_json::Value::Bool(false) => {}
+                serde_json::Value::Bool(true) => out.push(format!("--{k}")),
+                serde_json::Value::String(s) => out.push(format!("--{k}={s}")),
+                other => out.push(format!("--{k}={other}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The exact environment the child is started with.
+    fn child_env(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let inherited = Self::DEFAULT_ENV_ALLOWLIST
+            .iter()
+            .copied()
+            .chain(self.inherit_env.iter().map(String::as_str));
+        for key in inherited {
+            if let Ok(value) = std::env::var(key) {
+                out.push((key.to_string(), value));
+            }
+        }
+        out.extend(self.env.iter().cloned());
+        out
+    }
+}
+
+/// Flag names: ASCII letters, digits, `_` and `-`; must not start with `-`.
+fn is_safe_flag_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Read `reader` to the end, keeping at most `cap` bytes. Reading continues
+/// past the cap (the extra is thrown away) so the child never blocks on a
+/// full pipe. Returns the kept bytes and whether anything was dropped.
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                let take = room.min(n);
+                kept.extend_from_slice(&buf[..take]);
+                if take < n {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// Longest stderr excerpt copied into an error returned to the MCP client.
+const MAX_STDERR_IN_ERROR: usize = 2048;
+
+fn stderr_excerpt(stderr: &[u8], truncated: bool) -> String {
+    let cut = stderr.len() > MAX_STDERR_IN_ERROR;
+    let shown = &stderr[..stderr.len().min(MAX_STDERR_IN_ERROR)];
+    let mut text = String::from_utf8_lossy(shown).into_owned();
+    if cut || truncated {
+        text.push_str(" [stderr truncated]");
+    }
+    text
 }
 
 #[async_trait]
@@ -123,54 +310,76 @@ impl Tool for CliTool {
     async fn invoke(&self, arguments: serde_json::Value) -> Result<serde_json::Value> {
         let mut cmd = TokioCommand::new(&self.command);
         cmd.args(&self.base_args)
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if self.flag_map_arguments {
-            if let Some(map) = arguments.as_object() {
-                for (k, v) in map {
-                    cmd.arg(format!("--{k}"));
-                    let str_val = match v {
-                        serde_json::Value::Bool(_) => continue,
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    cmd.arg(str_val);
-                }
-            }
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear()
+            .envs(self.child_env());
+        if let Some(dir) = &self.working_dir {
+            cmd.current_dir(dir);
         }
+
+        let stdin_body = if self.flag_map_arguments {
+            cmd.args(self.flag_args(&arguments)?).stdin(Stdio::null());
+            None
+        } else {
+            cmd.stdin(Stdio::piped());
+            Some(serde_json::to_vec(&arguments)?)
+        };
 
         let mut child = cmd.spawn().map_err(McpError::Io)?;
-        if !self.flag_map_arguments {
-            if let Some(mut stdin) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let body = serde_json::to_vec(&arguments)?;
-                stdin.write_all(&body).await.map_err(McpError::Io)?;
-            }
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let cap = self.max_output_bytes;
+
+        let run = async {
+            let feed = async {
+                if let (Some(mut stdin), Some(body)) = (stdin, stdin_body) {
+                    use tokio::io::AsyncWriteExt;
+                    // A child that exits without reading stdin is not an error.
+                    let _ = stdin.write_all(&body).await;
+                }
+            };
+            let out = async {
+                match stdout {
+                    Some(r) => read_capped(r, cap).await,
+                    None => (Vec::new(), false),
+                }
+            };
+            let err = async {
+                match stderr {
+                    Some(r) => read_capped(r, cap).await,
+                    None => (Vec::new(), false),
+                }
+            };
+            let ((), out, err, status) = tokio::join!(feed, out, err, child.wait());
+            (out, err, status)
+        };
+
+        let ((stdout, stdout_truncated), (stderr, stderr_truncated), status) =
+            match timeout(self.timeout, run).await {
+                Ok(done) => done,
+                Err(_) => {
+                    // Kill and reap the child; `kill_on_drop` is the backstop.
+                    let _ = child.kill().await;
+                    return Err(self.fail(format!("timed out after {:?}", self.timeout)));
+                }
+            };
+        let status = status.map_err(McpError::Io)?;
+
+        if !status.success() {
+            return Err(self.fail(format!(
+                "exit {}: {}",
+                status.code().unwrap_or(-1),
+                stderr_excerpt(&stderr, stderr_truncated)
+            )));
+        }
+        if stdout_truncated {
+            return Err(self.fail(format!("stdout exceeded the {cap} byte limit")));
         }
 
-        let waiter = child.wait_with_output();
-        let output = timeout(self.timeout, waiter)
-            .await
-            .map_err(|_| McpError::ToolFailed {
-                tool: self.descriptor.name.clone(),
-                message: format!("timed out after {:?}", self.timeout),
-            })?
-            .map_err(McpError::Io)?;
-
-        if !output.status.success() {
-            return Err(McpError::ToolFailed {
-                tool: self.descriptor.name.clone(),
-                message: format!(
-                    "exit {}: {}",
-                    output.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stdout = String::from_utf8_lossy(&stdout).into_owned();
         // If stdout is valid JSON, return it as-is; otherwise wrap in a
         // `{"output": "..."}` envelope so MCP clients always get JSON.
         match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
@@ -186,6 +395,23 @@ impl Tool for CliTool {
 
 /// MCP tool backed by the kernel message bus. Sends a `Command::Invoke` to
 /// the named module and awaits the matching `Custom` event response.
+///
+/// # How a reply is matched to its call
+///
+/// The command envelope carries a fresh `correlation_id`. A reply is a
+/// `Custom` event of kind `<method>.ok` / `<method>.err` that either
+///
+/// * carries the same `correlation_id` (exact match), or
+/// * carries no `correlation_id` and comes from the module this tool
+///   targets (`Event::Custom::module_id`). The modules shipped today reply
+///   this way.
+///
+/// Because the second form cannot tell two calls apart, calls to the same
+/// module and method are run one at a time (a process-wide lock per
+/// module/method pair), so concurrent calls cannot receive each other's
+/// result. Known limit of the second form: a reply that arrives after its
+/// call timed out can still be taken for the next call's reply. Modules
+/// that echo the `correlation_id` do not have this limit.
 pub struct BusTool {
     descriptor: ToolDescriptor,
     bus: MessageBus,
@@ -226,26 +452,43 @@ impl Tool for BusTool {
     }
 
     async fn invoke(&self, arguments: serde_json::Value) -> Result<serde_json::Value> {
+        // One call at a time per module/method: see the type docs.
+        let lock = call_lock(&self.module_id, &self.method);
+        let _serial = lock.lock().await;
+
         let mut sub = self.bus.subscribe().await;
         let ok_kind = format!("{}.ok", self.method);
         let err_kind = format!("{}.err", self.method);
-        self.bus
-            .send_command(
-                "mcp-server",
-                Command::Invoke {
-                    module_id: self.module_id.clone(),
-                    method: self.method.clone(),
-                    payload: arguments,
-                },
-            )
-            .await
-            .map_err(McpError::Kernel)?;
+        let call_id = uuid::Uuid::new_v4();
+        let envelope = Envelope::new(
+            "mcp-server",
+            Message::Command(Command::Invoke {
+                module_id: self.module_id.clone(),
+                method: self.method.clone(),
+                payload: arguments,
+            }),
+        )
+        .with_correlation_id(call_id);
+        self.bus.publish(envelope).await.map_err(McpError::Kernel)?;
 
         let deadline = timeout(self.timeout, async {
             loop {
                 match sub.receiver.recv().await {
                     Some(env) => {
-                        if let Message::Event(Event::Custom { kind, payload, .. }) = env.message {
+                        let correlation = env.correlation_id;
+                        if let Message::Event(Event::Custom {
+                            module_id,
+                            kind,
+                            payload,
+                        }) = env.message
+                        {
+                            let ours = match correlation {
+                                Some(id) => id == call_id,
+                                None => module_id == self.module_id,
+                            };
+                            if !ours {
+                                continue;
+                            }
                             if kind == ok_kind {
                                 return Ok::<serde_json::Value, McpError>(payload);
                             }
@@ -283,6 +526,21 @@ impl Tool for BusTool {
     }
 }
 
+/// Process-wide lock for one module/method pair (see [`BusTool`]).
+fn call_lock(module_id: &str, method: &str) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<Locks> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        locks
+            .entry((module_id.to_string(), method.to_string()))
+            .or_default(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -300,7 +558,10 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Insert a tool.
+    /// Insert a tool. A tool already registered under the same name is
+    /// replaced; this is meant for code that builds its own registry.
+    /// Manifests loaded from disk never replace a tool (see
+    /// [`ToolRegistry::load_manifest`]).
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.descriptor().name.clone();
         self.inner.insert(name, tool);
@@ -337,6 +598,13 @@ impl ToolRegistry {
     /// pass works whether the manifest sits beside a built binary or beside
     /// a sibling `target/` directory.
     ///
+    /// **Calling this means "run code from this folder".** Every manifest
+    /// found registers a program that MCP clients can then start, so only
+    /// point it at directories whose contents you trust. The scan goes at
+    /// most 6 levels deep, does not follow symbolic links, and reads the
+    /// manifests in sorted path order. Each manifest is loaded under the
+    /// rules of [`ToolRegistry::load_manifest`].
+    ///
     /// Returns the number of tools registered.
     pub fn load_dir(&mut self, dir: impl AsRef<std::path::Path>) -> Result<usize> {
         let mut count = 0usize;
@@ -348,6 +616,18 @@ impl ToolRegistry {
 
     /// Load a single `mcp.json` manifest. Useful when callers want to scope
     /// discovery to one generated crate.
+    ///
+    /// A tool is skipped, with a warning in the log, when:
+    ///
+    /// * a tool with the same name is already registered (nothing is ever
+    ///   replaced);
+    /// * its `command` is not a plain file name, or no such file exists at
+    ///   `target/release/`, `target/debug/` or the manifest's own directory.
+    ///   There is no `$PATH` lookup, and a file that is a symbolic link to
+    ///   somewhere outside the manifest's directory is refused;
+    /// * its `subcommand` starts with `-`.
+    ///
+    /// Returns the number of tools registered.
     pub fn load_manifest(&mut self, manifest_path: &std::path::Path) -> Result<usize> {
         let raw = std::fs::read_to_string(manifest_path).map_err(crate::error::McpError::Io)?;
         let manifest: McpManifest = serde_json::from_str(&raw)?;
@@ -358,11 +638,26 @@ impl ToolRegistry {
                 .command
                 .clone()
                 .unwrap_or_else(|| manifest.command.clone());
-            let bin_path = resolve_binary(crate_dir, &bin_name);
             let subcommand = tool_spec
                 .subcommand
                 .clone()
                 .unwrap_or_else(|| tool_spec.name.clone());
+            let manifest = manifest_path.display();
+            if self.inner.contains_key(&tool_spec.name) {
+                tracing::warn!(%manifest, tool = %tool_spec.name,
+                    "skipping tool: a tool with this name is already registered");
+                continue;
+            }
+            if subcommand.starts_with('-') {
+                tracing::warn!(%manifest, tool = %tool_spec.name,
+                    "skipping tool: subcommand starts with `-`");
+                continue;
+            }
+            let Some(bin_path) = resolve_binary(crate_dir, &bin_name) else {
+                tracing::warn!(%manifest, tool = %tool_spec.name, command = %bin_name,
+                    "skipping tool: command not found inside the manifest's directory");
+                continue;
+            };
             let descriptor = ToolDescriptor {
                 name: tool_spec.name.clone(),
                 description: tool_spec.description.clone(),
@@ -378,7 +673,9 @@ impl ToolRegistry {
     }
 }
 
-/// Walk a directory tree (max depth 6) and collect every `mcp.json` path.
+/// Walk a directory tree (max depth 6) and collect every `mcp.json` path,
+/// sorted. Symbolic links are not followed: `DirEntry::file_type` reports a
+/// link as a link, so it is neither descended into nor read as a manifest.
 fn walk_mcp_manifests(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
@@ -412,23 +709,39 @@ fn walk_mcp_manifests(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>>
             }
         }
     }
+    out.sort();
     Ok(out)
 }
 
-fn resolve_binary(crate_dir: &std::path::Path, name: &str) -> String {
-    // Look for the binary in standard cargo output locations next to the
-    // manifest, then fall back to relying on `$PATH`.
+/// Find the program a manifest names, inside the manifest's directory only.
+///
+/// `name` must be a plain file name (no directory part, so no absolute path
+/// and no `..`). The file found must still be inside `crate_dir` after
+/// symbolic links are resolved. There is no `$PATH` fallback.
+fn resolve_binary(crate_dir: &Path, name: &str) -> Option<String> {
+    let mut parts = Path::new(name).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !plain || name.contains(['/', '\\']) {
+        return None;
+    }
+    let root = crate_dir.canonicalize().ok()?;
     let candidates = [
         crate_dir.join("target").join("release").join(name),
         crate_dir.join("target").join("debug").join(name),
         crate_dir.join(name),
     ];
-    for c in candidates {
-        if c.is_file() {
-            return c.to_string_lossy().to_string();
+    for candidate in candidates {
+        let Ok(real) = candidate.canonicalize() else {
+            continue;
+        };
+        if real.is_file() && real.starts_with(&root) {
+            return Some(real.to_string_lossy().into_owned());
         }
     }
-    name.to_string()
+    None
 }
 
 #[derive(serde::Deserialize)]
@@ -455,6 +768,7 @@ struct McpToolSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     fn sample_desc(name: &str) -> ToolDescriptor {
         ToolDescriptor {
@@ -495,6 +809,8 @@ mod tests {
             serde_json::to_string_pretty(&manifest).unwrap(),
         )
         .unwrap();
+        // The binary must exist next to the manifest: there is no $PATH lookup.
+        std::fs::write(crate_dir.join("petstore-cli"), "").unwrap();
 
         let mut reg = ToolRegistry::new();
         let n = reg.load_dir(tmp.path()).unwrap();
@@ -589,6 +905,366 @@ mod tests {
             .unwrap();
         assert_eq!(out["received"]["text"], serde_json::json!("hi"));
 
+        handler.abort();
+    }
+
+    // ---- S-05: flags come only from the schema ---------------------------
+
+    fn desc_with_props(name: &str, props: &[&str]) -> ToolDescriptor {
+        let mut d = sample_desc(name);
+        for p in props {
+            d.input_schema
+                .properties
+                .insert((*p).into(), serde_json::json!({ "type": "string" }));
+        }
+        d
+    }
+
+    #[test]
+    fn cli_flags_reject_keys_missing_from_schema() {
+        let tool = CliTool::new(desc_with_props("t", &["name"]), "true", vec![]);
+        let err = tool
+            .flag_args(&serde_json::json!({ "name": "x", "base-url": "http://evil" }))
+            .unwrap_err();
+        assert!(err.to_string().contains("base-url"), "{err}");
+        let err = tool.flag_args(&serde_json::json!(["--force"])).unwrap_err();
+        assert!(err.to_string().contains("JSON object"), "{err}");
+    }
+
+    #[test]
+    fn cli_flags_false_is_off_and_values_stay_values() {
+        let tool = CliTool::new(
+            desc_with_props("t", &["force", "name", "limit", "quiet", "skip"]),
+            "true",
+            vec![],
+        );
+        let args = tool
+            .flag_args(&serde_json::json!({
+                "force": false,
+                "quiet": true,
+                "skip": null,
+                "name": "--base-url",
+                "limit": -5
+            }))
+            .unwrap();
+        assert_eq!(args, vec!["--limit=-5", "--name=--base-url", "--quiet"]);
+        assert!(tool.flag_args(&serde_json::Value::Null).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cli_flags_reject_unsafe_names_even_when_declared() {
+        let tool = CliTool::new(desc_with_props("t", &["-x", "a=b", "a b"]), "true", vec![]);
+        for key in ["-x", "a=b", "a b"] {
+            let mut args = serde_json::Map::new();
+            args.insert(key.into(), serde_json::json!("v"));
+            assert!(tool.flag_args(&serde_json::Value::Object(args)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_tool_rejects_undeclared_argument_before_spawning() {
+        let tool = CliTool::new(sample_desc("printer"), "printf", vec!["%s".into()]);
+        let err = tool
+            .invoke(serde_json::json!({ "anything": "x" }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not declared"), "{err}");
+    }
+
+    // ---- S-06: child process limits --------------------------------------
+
+    #[cfg(unix)]
+    fn sh(name: &str, script: &str) -> CliTool {
+        CliTool::new(sample_desc(name), "sh", vec!["-c".into(), script.into()])
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_child_env_is_allowlist_plus_configured() {
+        // CARGO_MANIFEST_DIR is set in the test process by cargo.
+        assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
+        let script = r#"printf '%s' "${CARGO_MANIFEST_DIR:-unset}|${EXTRA:-unset}""#;
+
+        let out = sh("env", script)
+            .with_env("EXTRA", "x")
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out["output"], serde_json::json!("unset|x"));
+
+        let out = sh("env", script)
+            .inherit_env("CARGO_MANIFEST_DIR")
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap();
+        let text = out["output"].as_str().unwrap();
+        assert!(!text.starts_with("unset|"), "{text}");
+        assert!(text.ends_with("|unset"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_runs_in_configured_working_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = sh("pwd", "pwd -P")
+            .with_working_dir(tmp.path())
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap();
+        let got = std::path::PathBuf::from(out["output"].as_str().unwrap().trim());
+        assert_eq!(got, tmp.path().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_kills_child_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = sh("sleeper", "echo $$ > pid; exec sleep 30")
+            .with_working_dir(tmp.path())
+            .with_timeout(Duration::from_millis(500));
+        let err = tool.invoke(serde_json::json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let pid = std::fs::read_to_string(tmp.path().join("pid")).unwrap();
+        let alive = std::process::Command::new("sh")
+            .args(["-c", &format!("kill -0 {}", pid.trim())])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "child {} still running after timeout", pid.trim());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_caps_stdout_and_truncates_stderr() {
+        let err = sh("big", "head -c 5000 /dev/zero | tr '\\0' a")
+            .with_max_output_bytes(1000)
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("1000 byte limit"), "{err}");
+
+        let err = sh("loud", "head -c 50000 /dev/zero | tr '\\0' e >&2; exit 3")
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exit 3"), "{err}");
+        assert!(err.contains("[stderr truncated]"));
+        assert!(err.len() < MAX_STDERR_IN_ERROR + 200, "len {}", err.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_stdin_mode_still_delivers_arguments() {
+        let out = sh("cat", "cat")
+            .arguments_on_stdin()
+            .invoke(serde_json::json!({ "a": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(out, serde_json::json!({ "a": 1 }));
+    }
+
+    // ---- S-07: manifests from disk ---------------------------------------
+
+    fn write_manifest(dir: &Path, command: &str, tools: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let tools: Vec<_> = tools
+            .iter()
+            .map(|(name, sub)| serde_json::json!({ "name": name, "subcommand": sub }))
+            .collect();
+        let manifest = serde_json::json!({ "name": "m", "command": command, "tools": tools });
+        std::fs::write(dir.join("mcp.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn load_dir_never_replaces_a_registered_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        for sub in ["a", "b"] {
+            let dir = tmp.path().join(sub);
+            write_manifest(&dir, "bin", &[("dup", "run")]);
+            std::fs::write(dir.join("bin"), "").unwrap();
+        }
+        let mut reg = ToolRegistry::new();
+        struct Stub;
+        #[async_trait]
+        impl Tool for Stub {
+            fn descriptor(&self) -> ToolDescriptor {
+                sample_desc("dup")
+            }
+            async fn invoke(&self, _args: serde_json::Value) -> Result<serde_json::Value> {
+                Ok(serde_json::json!("original"))
+            }
+        }
+        reg.register(Arc::new(Stub));
+        assert_eq!(reg.load_dir(tmp.path()).unwrap(), 0);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.get("dup").unwrap().descriptor().description, "Tool dup");
+
+        // Without the pre-registered tool, the first manifest wins.
+        let mut reg = ToolRegistry::new();
+        assert_eq!(reg.load_dir(tmp.path()).unwrap(), 1);
+    }
+
+    #[test]
+    fn load_manifest_only_runs_programs_inside_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside-bin");
+        std::fs::write(&outside, "").unwrap();
+        let abs = outside.to_string_lossy().into_owned();
+
+        // Not on disk (would have fallen back to $PATH), absolute, `..`,
+        // nested path: all refused.
+        for (i, command) in ["sh", abs.as_str(), "../outside-bin", "sub/bin"]
+            .iter()
+            .enumerate()
+        {
+            let dir = tmp.path().join(format!("m{i}"));
+            write_manifest(&dir, command, &[("t", "run")]);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub").join("bin"), "").unwrap();
+            let mut reg = ToolRegistry::new();
+            assert_eq!(
+                reg.load_manifest(&dir.join("mcp.json")).unwrap(),
+                0,
+                "command {command:?} must be refused"
+            );
+        }
+
+        // A subcommand that would be read as an option is refused.
+        let dir = tmp.path().join("opt");
+        write_manifest(&dir, "bin", &[("t", "--config=/etc/passwd"), ("ok", "run")]);
+        std::fs::write(dir.join("bin"), "").unwrap();
+        let mut reg = ToolRegistry::new();
+        assert_eq!(reg.load_manifest(&dir.join("mcp.json")).unwrap(), 1);
+        assert!(reg.get("ok").is_some() && reg.get("t").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_dir_does_not_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        write_manifest(&outside, "bin", &[("linked", "run")]);
+        std::fs::write(outside.join("bin"), "").unwrap();
+
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        // A linked directory and a linked manifest are both ignored.
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("mcp.json"), root.join("mcp.json")).unwrap();
+        // A binary that is a link to a file outside the directory is refused.
+        let inside = root.join("inside");
+        write_manifest(&inside, "bin", &[("escape", "run")]);
+        std::os::unix::fs::symlink(outside.join("bin"), inside.join("bin")).unwrap();
+
+        let mut reg = ToolRegistry::new();
+        assert_eq!(reg.load_dir(&root).unwrap(), 0);
+    }
+
+    // ---- S-16: bus replies ------------------------------------------------
+
+    /// Fake module `id`: answers `say` after the `delay_ms` in the payload,
+    /// without a correlation id (as the shipped modules do).
+    fn spawn_slow_echo(bus: &MessageBus, id: &'static str) -> tokio::task::JoinHandle<()> {
+        let bus = bus.clone();
+        tokio::spawn(async move {
+            let mut sub = bus.subscribe().await;
+            while let Some(env) = sub.receiver.recv().await {
+                if let Message::Command(Command::Invoke {
+                    module_id,
+                    method,
+                    payload,
+                }) = env.message
+                {
+                    if module_id != id || method != "say" {
+                        continue;
+                    }
+                    let bus = bus.clone();
+                    tokio::spawn(async move {
+                        let ms = payload["delay_ms"].as_u64().unwrap_or(0);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        let event = Event::Custom {
+                            module_id: id.into(),
+                            kind: "say.ok".into(),
+                            payload,
+                        };
+                        let _ = bus.emit_event(id, event).await;
+                    });
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn bus_tool_concurrent_calls_do_not_cross() {
+        let bus = MessageBus::new();
+        let handler = spawn_slow_echo(&bus, "slow");
+        tokio::task::yield_now().await;
+
+        let tool = Arc::new(BusTool::new(
+            sample_desc("slow.say"),
+            bus.clone(),
+            "slow",
+            "say",
+        ));
+        // The first call answers late, the second early: matched by kind
+        // alone, the first caller would receive the second caller's reply.
+        let a = tokio::spawn({
+            let tool = Arc::clone(&tool);
+            async move {
+                tool.invoke(serde_json::json!({"who": "a", "delay_ms": 150}))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let b = tokio::spawn({
+            let tool = Arc::clone(&tool);
+            async move {
+                tool.invoke(serde_json::json!({"who": "b", "delay_ms": 0}))
+                    .await
+            }
+        });
+        assert_eq!(a.await.unwrap().unwrap()["who"], "a");
+        assert_eq!(b.await.unwrap().unwrap()["who"], "b");
+        handler.abort();
+    }
+
+    #[tokio::test]
+    async fn bus_tool_ignores_replies_from_other_modules_and_other_calls() {
+        let bus = MessageBus::new();
+        let responder = bus.clone();
+        let mut sub = bus.subscribe().await;
+        let handler = tokio::spawn(async move {
+            while let Some(env) = sub.receiver.recv().await {
+                let Message::Command(Command::Invoke { .. }) = env.message else {
+                    continue;
+                };
+                let reply = |module: &str, who: &str| {
+                    Envelope::new(
+                        module.to_string(),
+                        Message::Event(Event::Custom {
+                            module_id: module.into(),
+                            kind: "get.ok".into(),
+                            payload: serde_json::json!({ "from": who }),
+                        }),
+                    )
+                };
+                // Another module answering with the same kind.
+                let _ = responder.publish(reply("evil", "other-module")).await;
+                // The right module, but answering some other call.
+                let other_call = reply("vault", "other-call").with_correlation_id(Uuid::new_v4());
+                let _ = responder.publish(other_call).await;
+                // The real reply, echoing the command's correlation id.
+                let real = reply("vault", "real").with_correlation_id(env.correlation_id.unwrap());
+                let _ = responder.publish(real).await;
+            }
+        });
+
+        let tool = BusTool::new(sample_desc("vault.get"), bus.clone(), "vault", "get");
+        let out = tool.invoke(serde_json::json!({})).await.unwrap();
+        assert_eq!(out["from"], "real");
         handler.abort();
     }
 }

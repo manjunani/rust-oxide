@@ -7,11 +7,13 @@
 
 use serde_json::{json, Value};
 
+use crate::emit::safe;
 use crate::error::Result;
 use crate::ir::{ApiKind, ApiSpec};
 
 /// Build the `module.json` contents as pretty-printed JSON.
 pub fn render(spec: &ApiSpec) -> Result<String> {
+    let spec = &safe::harden(spec);
     let id = spec.name.replace('_', "-");
     let bin = format!("{id}-cli");
 

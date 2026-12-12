@@ -6,11 +6,13 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::emit::safe;
 use crate::error::Result;
 use crate::ir::{ApiSpec, Operation, ParamLocation};
 
 /// Render the `mcp.json` contents as pretty-printed JSON.
 pub fn render(spec: &ApiSpec) -> Result<String> {
+    let spec = &safe::harden(spec);
     let bin = format!("{}-cli", spec.name.replace('_', "-"));
 
     let tools: Vec<Value> = spec

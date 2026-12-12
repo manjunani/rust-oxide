@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security — hardening batch after the independent review (2026-12-12)
+
+Fixes the four high findings and most medium findings of `docs/reviews/2026-12-12-fit-review.md`.
+Several of these change behaviour; each crate's list says how. What is still open is in `BACKLOG.md`.
+
+**`oxide-gen` — a hostile spec can no longer inject code or dependencies**
+
+- Every string from the spec is escaped for the place it is written to (Rust string, doc comment, identifier,
+  TOML, YAML, Markdown, URL template). New `emit/safe.rs`.
+- **Behaviour change:** a spec version that is not semver (`v2`, a date) becomes `0.1.0`; `1` and `1.2` are padded.
+  Names that are Rust keywords get a suffix (`self` → `self_`). Code fences in descriptions are neutralised
+  so they cannot run as doctests in the generated crate.
+
+**`oxide-mcp-server` — network transports and `CliTool`**
+
+- SSE and WebSocket: loopback bind unless `TransportOptions::allow_non_loopback(true)`; requests with a
+  non-loopback `Origin` get 403; optional bearer token; unknown SSE session gets 404; closed sessions are removed.
+- `CliTool`: only keys declared in the tool's input schema become flags; `false` no longer sets a flag;
+  values are sent as `--key=value`; the child is killed on timeout; the environment is cleared to a small
+  allowlist (`with_env` / `inherit_env` add more); output is capped at 1 MiB; optional working directory.
+- `load_dir`: a manifest can only register a binary that sits next to it (no `$PATH` fallback) and can never
+  replace an already registered tool.
+- `BusTool`: calls carry a correlation id and same-method calls are serialised, so replies cannot cross.
+- **Behaviour change:** binding to `0.0.0.0` now needs an explicit opt-in; `CliTool` children no longer see
+  the server's environment (including API tokens) unless told to.
+
+**`oxide-mesh` — bus bridge and TCP mesh**
+
+- Mutual TLS: `tls_server_config_mtls` requires a client certificate; `tls_client_config_mtls` presents one.
+- **Breaking:** `BusBridge::serve_tls` takes a `BridgePolicy`. It forwards nothing unless allowlisted and
+  refuses clients without a verified certificate unless set insecure on purpose.
+- TCP mesh: 1 MiB line cap, first message must be `Hello`, an id already in use is refused, a sender cannot
+  claim another peer's id, optional shared secret. `MeshError` gains `DuplicatePeer` and `FrameTooLarge`.
+
+**`oxide-k` — bus, WASM executor, registry encryption**
+
+- Capability tokens are issued only by a `BusAuthority` (from `MessageBus::guarded()`), are bound to their
+  holder, and are checked against the message. On a guarded bus plain `publish` is denied.
+  **Breaking:** `grant_capability` / `revoke_capability` are removed; `publish_with_capability` takes a
+  `&CapabilityToken`. The default bus is still unguarded.
+- WASM executor: fuel budget per call, 64 MiB memory cap (`WasmLimits`), bad guest pointers return an error
+  instead of panicking the host.
+- Registry encryption: Argon2id with a per-file salt instead of plain SHA-256; empty keys are rejected; each
+  value is bound to its config key name. **Migration:** registries encrypted by 0.3.x must run
+  `StateRegistry::migrate_legacy_encryption()` once; until then reads of old values return an error that says so.
+- `Event::Custom` now serialises its `kind` field as `event_kind`. Before, it clashed with the `kind` tag of
+  `Message`, so a custom event could not survive a JSON round trip (for example across the bus bridge).
+
+**`oxide-browser-sh`, `oxide-llm-orchestrator`**
+
+- `BrowserSession::navigate` accepts only `http` and `https` unless `with_allowed_schemes` adds more.
+- LLM healing: page HTML is fenced as untrusted data and capped; the model's reply must be one small JSON
+  object naming an allowed selector kind for the failed action, otherwise the rule-based fallback is used.
+- Budget guard: streaming calls are counted; a call without usage data is estimated; with a dollar cap set,
+  a model that has no price entry is refused.
+
+**CI and release**
+
+- Actions are pinned by commit hash; `wasm-pack` is installed with `cargo install --locked` instead of `curl | sh`.
+- Release: read-only permissions except the job that creates the GitHub Release; a `verify` job (fmt, clippy,
+  tests) gates every build and publish; `cargo publish` no longer uses `--no-verify`, no longer puts the token
+  on a command line, and fails on any error other than "already published".
+- CI: new job that tests the optional features; a new push cancels the older run on the same branch.
+
 ### Security — `MirrorStore::query` is now read-only (2026-12-12)
 
 - Before, `query` checked only the first word of the SQL, so `WITH x AS (SELECT 1) DELETE FROM ...`

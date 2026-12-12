@@ -365,15 +365,19 @@ Stated plainly so nobody builds on a guarantee that is not there.
 
 | Area | What the code does | What it does not do |
 |------|--------------------|---------------------|
-| Registry encryption (`oxide-k`, feature `encrypted`) | AES-256-GCM on **config values only**; the key is the SHA-256 of the string you pass in | No SQLCipher, no OS keyring, no salted key-derivation function (use a high-entropy key, not a password); module metadata and the XAI log are stored in plain text |
-| Bus access control (`oxide-k`) | `publish_with_capability` rejects tokens that were not granted | Plain `publish` is unguarded, so access control is opt-in, not enforced |
-| Generated CLIs and `CliTool` (`oxide-gen`, `oxide-mcp-server`) | Run as ordinary child processes with a timeout | No sandbox: a tool has the full rights of the user that started the server |
+| Registry encryption (`oxide-k`, feature `encrypted`) | AES-256-GCM on **config values only**; the key is derived with Argon2id and a random salt per file; each value is bound to its config key name | No SQLCipher, no OS keyring; module metadata and the XAI log are stored in plain text; registries written by 0.3.x need a one-off `migrate_legacy_encryption()` |
+| Bus access control (`oxide-k`) | On a guarded bus (`MessageBus::guarded()`, `Kernel::in_memory_guarded()`) every publish needs a token issued by the `BusAuthority` and bound to its holder | The default bus (`MessageBus::new()`, `Kernel::in_memory()`) is still unguarded; delivery is broadcast, so every subscriber reads every message; the bundled modules are not yet wired for a guarded bus |
+| Generated CLIs and `CliTool` (`oxide-gen`, `oxide-mcp-server`) | Run as child processes with a timeout that kills the child, a cleared environment plus a small allowlist, capped output, and only schema-declared flags | No OS sandbox: a tool has the full file and network rights of the user that started the server |
+| MCP network transports (`oxide-mcp-server`, features `sse`, `websocket`) | Loopback bind by default, `Origin` check, optional bearer token | No TLS, no `Host` header check; put a reverse proxy in front for anything beyond localhost |
+| Mesh and bus bridge (`oxide-mesh`) | Optional mutual TLS; the bridge forwards only what a `BridgePolicy` allowlists; frame size cap; duplicate peer ids refused | Plain TCP is unauthenticated (trusted networks only); a peer id is not bound to the client certificate |
+| WASM executor (`oxide-k`, feature `wasmtime-runtime`) | Fuel budget per call and a memory cap; bad guest pointers return an error | Calls are synchronous; no WASI, no per-module capability list |
+| Browser automation (`oxide-browser-sh`) | `navigate` takes `http` and `https` only unless a scheme is opted in; page HTML is fenced as untrusted data in the healing prompt and the model reply is validated | Redirects and private-network hosts are not blocked; a healed CSS selector can still point at any element |
 | "Kernel" | Module lifecycle, message bus and state registry inside one process | Not an OS kernel: no scheduling, isolation or resource limits |
 | LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint | No native Anthropic Messages API client |
 | gRPC input (`oxide-gen`) | Hand-written parser for a proto3 subset | `oneof`, `map` and `option` lines are skipped, so those fields are missing from the generated types; imports are not followed; proto2 is untested |
 | Schemas (`oxide-gen`) | Primitives, refs, arrays, objects | `oneOf` / `anyOf` and deep refs fall back to `serde_json::Value` |
 | Real-world testing | Unit and integration tests against fixtures and mocks | Not yet run against large public API specs or under load |
-| Releases | Tag-triggered publish to crates.io | The publish step uses `--no-verify` and downgrades publish errors to warnings |
+| Releases | Tag-triggered publish to crates.io, gated on fmt, clippy and tests | Uses a long-lived crates.io token, not trusted publishing |
 
 ## Build & run
 

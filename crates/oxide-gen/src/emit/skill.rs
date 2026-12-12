@@ -2,10 +2,12 @@
 
 use std::fmt::Write;
 
+use crate::emit::safe::{self, md_code, md_inline};
 use crate::ir::{ApiSpec, ParamLocation};
 
 /// Render the SKILL.md contents for the given spec.
 pub fn render(spec: &ApiSpec) -> String {
+    let spec = &safe::harden(spec);
     let mut out = String::new();
     let skill_name = spec.name.replace('_', "-");
     let bin = format!("{skill_name}-cli");
@@ -16,7 +18,7 @@ pub fn render(spec: &ApiSpec) -> String {
     writeln!(
         out,
         "description: {}",
-        yaml_inline(spec.description.as_deref().unwrap_or(&spec.display_name))
+        safe::yaml_str(spec.description.as_deref().unwrap_or(&spec.display_name))
     )
     .unwrap();
     writeln!(out, "version: {}", spec.version).unwrap();
@@ -24,16 +26,21 @@ pub fn render(spec: &ApiSpec) -> String {
     writeln!(out, "binary: {bin}").unwrap();
     writeln!(out, "---").unwrap();
     writeln!(out).unwrap();
-    writeln!(out, "# {} — generated client", spec.display_name).unwrap();
+    writeln!(
+        out,
+        "# {} — generated client",
+        md_inline(&spec.display_name)
+    )
+    .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
         "This skill wraps `{bin}`, an auto-generated client for the `{}` API.",
-        spec.display_name
+        md_code(&spec.display_name)
     )
     .unwrap();
     if let Some(base) = &spec.base_url {
-        writeln!(out, "Default endpoint: `{base}`.").unwrap();
+        writeln!(out, "Default endpoint: `{}`.", md_code(base)).unwrap();
         writeln!(
             out,
             "Override with `--base-url <URL>` or the `OXIDE_BASE_URL` environment variable."
@@ -49,11 +56,11 @@ pub fn render(spec: &ApiSpec) -> String {
         if let Some(desc) = &op.description {
             writeln!(out).unwrap();
             for line in desc.lines() {
-                writeln!(out, "{line}").unwrap();
+                writeln!(out, "{}", md_inline(line)).unwrap();
             }
         }
         writeln!(out).unwrap();
-        writeln!(out, "- **Endpoint:** `{}`", op.endpoint).unwrap();
+        writeln!(out, "- **Endpoint:** `{}`", md_code(&op.endpoint)).unwrap();
         writeln!(out, "- **Returns:** `{}`", op.return_type).unwrap();
         if op.streaming.is_streaming() {
             writeln!(out, "- **Streaming:** `{}`", op.streaming.label()).unwrap();
@@ -91,21 +98,6 @@ pub fn render(spec: &ApiSpec) -> String {
     .unwrap();
 
     out
-}
-
-fn yaml_inline(s: &str) -> String {
-    // A safe-enough YAML scalar: wrap in double quotes if it contains
-    // characters that would otherwise need escaping; otherwise use the plain
-    // form.
-    let needs_quote = s
-        .chars()
-        .any(|c| matches!(c, ':' | '#' | '"' | '\'' | '\n' | '{' | '}' | '[' | ']'));
-    if needs_quote {
-        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        s.to_string()
-    }
 }
 
 fn kebab(s: &str) -> String {

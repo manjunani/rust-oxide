@@ -17,6 +17,17 @@ pub enum MeshError {
     #[error("unknown peer `{0}`")]
     UnknownPeer(String),
 
+    /// A peer id is already held by a live peer and may not be replaced.
+    #[error("peer id `{0}` is already in use")]
+    DuplicatePeer(String),
+
+    /// An inbound line exceeded the frame limit; the connection is dropped.
+    #[error("inbound line exceeds the {limit}-byte limit")]
+    FrameTooLarge {
+        /// The limit that was exceeded, in bytes.
+        limit: usize,
+    },
+
     /// Wrapped kernel error.
     #[error("kernel error: {0}")]
     Kernel(#[from] oxide_k::KernelError),

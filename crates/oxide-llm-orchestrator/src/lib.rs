@@ -33,8 +33,8 @@ pub mod summarize;
 
 pub use budget::{BudgetCaps, BudgetGuard, BudgetState, ModelRate, Pricing};
 pub use client::{
-    ChatMessage, ChatRequest, ChatResponse, ChatRole, CompletionStream, LlmClient, MockLlmClient,
-    OpenAiClient, ResponseFormat, ToolCall, ToolSpec,
+    ChatMessage, ChatRequest, ChatResponse, ChatRole, CompletionStream, LlmClient, MeteredStream,
+    MockLlmClient, OpenAiClient, ResponseFormat, ToolCall, ToolSpec, Usage, UsageHandle,
 };
 pub use error::{LlmError, Result};
 pub use healing::LlmHealing;

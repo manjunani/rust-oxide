@@ -235,8 +235,8 @@ For cross-host, swap `LocalMesh::new()` for `TcpMesh::serve(addr)` on the listen
 * **It is not a runtime / daemon.** Nothing listens by default. You build a Rust binary, you call the APIs.
 * **It does not provide a web UI.** All output is JSON, Markdown, or stdout.
 * **It does not ship a managed LLM.** Bring your own OpenAI-compatible endpoint.
-* **It does not enforce auth/authz by default.** The kernel bus, the mesh, and the MCP server all assume a trusted local context. Capability tokens on the bus and TLS on the mesh exist but are opt-in.
-* **It does not sandbox anything.** Generated CLIs and MCP `CliTool`s run with the full rights of the user who started them.
+* **It does not enforce auth/authz by default.** The default kernel bus and the plain TCP mesh assume a trusted local context. A guarded bus (`MessageBus::guarded()`), mutual TLS on the mesh and a bearer token on the MCP network transports exist but are opt-in. The MCP network transports bind to loopback and check `Origin` by default.
+* **It does not sandbox anything at the OS level.** Generated CLIs and MCP `CliTool`s run with the file and network rights of the user who started them (the environment is cleared to a small allowlist, and output and run time are capped).
 * **It does not promise zero-downtime upgrades**, hot module reload, or graceful crash recovery — modules are registered programmatically and restart by re-running the host binary.
 * **It is not stable.** `0.3.0` is on crates.io, but it is pre-1.0 and APIs will move.
 
