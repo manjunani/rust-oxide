@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use oxide_gen::{generate_from_path, ApiKind};
+use oxide_gen::{generate_from_path_with, ApiKind, GenerateOptions};
 use tracing::{info, Level};
 
 #[derive(Parser, Debug)]
@@ -32,6 +32,12 @@ struct Args {
     /// title or package).
     #[arg(long)]
     name: Option<String>,
+
+    /// Extra directory to search for imported `.proto` files (gRPC only;
+    /// may be given more than once). The directory of the spec file is
+    /// always searched.
+    #[arg(long = "proto-include", value_name = "DIR")]
+    proto_include: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -60,11 +66,14 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     info!(spec = ?args.spec, output = ?args.output, "starting generation");
 
-    let report = generate_from_path(
+    let mut options = GenerateOptions::default();
+    options.proto_include_dirs = args.proto_include;
+    let report = generate_from_path_with(
         &args.spec,
         args.kind.map(Into::into),
         &args.output,
         args.name.as_deref(),
+        &options,
     )?;
 
     info!(

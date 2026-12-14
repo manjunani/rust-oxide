@@ -5,7 +5,7 @@
 //!
 //! * Type-safe Rust structs / enums for the spec's data models.
 //! * A `reqwest`-based asynchronous client (for OpenAPI and GraphQL) or a
-//!   `tonic`-shaped scaffold (for gRPC) with one method per operation.
+//!   `tonic` client (for gRPC) with one method per operation.
 //! * A `clap` CLI that exposes every operation as a subcommand.
 //! * A `SKILL.md` file with YAML frontmatter for Claude Code.
 //! * An `mcp.json` file describing the CLI as MCP-callable tools.
@@ -22,7 +22,7 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub mod emit;
 pub mod error;
@@ -31,6 +31,15 @@ pub mod parsers;
 
 pub use error::{GenError, Result};
 pub use ir::{ApiKind, ApiSpec};
+
+/// Options for [`generate_from_path_with`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct GenerateOptions {
+    /// Extra directories searched for `import`ed `.proto` files, before the
+    /// directory of the spec file itself. Ignored for other spec kinds.
+    pub proto_include_dirs: Vec<PathBuf>,
+}
 
 /// Top-level entry point: parse the spec at `spec_path`, optionally
 /// overriding the auto-detected kind, then emit a complete generated crate
@@ -43,6 +52,23 @@ pub fn generate_from_path(
     kind: Option<ApiKind>,
     output_dir: &Path,
     crate_name: Option<&str>,
+) -> Result<emit::EmitReport> {
+    generate_from_path_with(
+        spec_path,
+        kind,
+        output_dir,
+        crate_name,
+        &GenerateOptions::default(),
+    )
+}
+
+/// Like [`generate_from_path`], with extra [`GenerateOptions`].
+pub fn generate_from_path_with(
+    spec_path: &Path,
+    kind: Option<ApiKind>,
+    output_dir: &Path,
+    crate_name: Option<&str>,
+    options: &GenerateOptions,
 ) -> Result<emit::EmitReport> {
     let kind = kind
         .or_else(|| ApiKind::infer_from_path(spec_path))
@@ -62,7 +88,7 @@ pub fn generate_from_path(
     let mut spec = match kind {
         ApiKind::OpenApi => parsers::openapi::parse(&raw)?,
         ApiKind::GraphQl => parsers::graphql::parse(&raw)?,
-        ApiKind::Grpc => parsers::proto::parse(&raw)?,
+        ApiKind::Grpc => parsers::proto::parse_file(spec_path, &options.proto_include_dirs)?,
     };
     spec.raw_spec = Some(raw);
 

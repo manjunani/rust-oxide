@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added and fixed — proof on real inputs and the Anthropic client (2026-12-14)
+
+Closes backlog items P-01, P-02, P-03, P-04, G-01, H-07 and part of H-08. What is still open is in `BACKLOG.md`.
+
+**`oxide-gen` — descriptor-based proto parsing and real-spec runs (P-02, P-01)**
+
+- `.proto` files are compiled with `protox` to a descriptor set; the old hand-written parser is removed.
+  Now supported: `oneof` (one `Option` field per member), `map`, nested messages and enums (flattened names),
+  enums, `optional`, imports (spec folder plus the new repeatable `--proto-include <DIR>` flag; `..` and
+  absolute imports are refused), comments as descriptions, and proto2. Invalid proto is now an error.
+- Generated gRPC crates build from an embedded `proto/descriptor.bin`, so they need no `protoc`.
+  Client-streaming methods return one message (before, the crate did not compile).
+- **Breaking:** `ir::ApiSpec` has a new field `proto: Option<ProtoBundle>`; struct literals need `proto: None`.
+  New: `parsers::proto::parse_file`, `GenerateOptions`, `generate_from_path_with`.
+- Fixes found on real specs: OpenAPI `$ref` parameters, request bodies and responses are resolved (they were
+  dropped); path-level parameters are included; vendor JSON media types are accepted; list, enum and object
+  parameters are serialised correctly; duplicate and reserved names get a suffix; unknown references and alias
+  cycles fall back to `serde_json::Value`; recursive structs are boxed. GraphQL interfaces become structs,
+  unions and custom scalars become `serde_json::Value`, and arguments keep their schema names.
+- New `scripts/real-specs.sh` and a manual-plus-weekly `Real specs` workflow run the generator on pinned
+  public specs and `cargo check` each result. Results and fallbacks are in `docs/real-specs.md`.
+
+**`oxide-llm-orchestrator` — native Anthropic Messages API client (G-01)**
+
+- New `AnthropicClient` (`anthropic.rs`) behind the existing `LlmClient` trait: system prompt, tool use,
+  streaming, usage counts, error mapping. Builder for key, base URL, API version, model, `max_tokens`, timeout.
+- `Pricing::with_claude_models()` adds list prices for the current Claude models to the budget guard.
+- Tested against a local mock server only. It has not been run against the real API.
+
+**`oxide-mcp-server` — protocol conformance (P-03)**
+
+- Version negotiation for the `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` revisions.
+- **Behaviour change:** a tool that fails returns a result with `isError: true` instead of a JSON-RPC error;
+  an unknown tool gets `-32602`; a request that is valid JSON but not a valid request gets `-32600`
+  (was `-32700`); `tools/call` sent without an id is no longer run; `ping` returns `{}`.
+- New `tests/conformance.rs`, `examples/stdio_demo.rs` and `docs/mcp-conformance.md`, which lists every
+  requirement checked and the known gaps. The official MCP inspector was not run.
+
+**`oxide-compress` — measured sizes and two content-loss fixes (P-04)**
+
+- New `docs/compress-benchmarks.md` with before/after sizes on seven sample inputs, reproducible with
+  `cargo run -p oxide-compress --example token_report`. Token counts are estimates, not a real tokenizer.
+- **Fixed:** `strip_metadata` treated any `<` as a tag start and deleted text such as `p95 latency < 400 ms`.
+  It now only strips `<` followed by a letter, `/`, `!` or `?`, and keeps a `<` that is never closed.
+- **Fixed:** the text of `<script>` and `<style>` elements and HTML comments is now removed, not kept as content.
+- `&amp;` is decoded last, so `&amp;lt;` stays `&lt;`.
+- Known loss, recorded in a test: an angle-bracket placeholder such as `<service-name>` in plain text is
+  still removed. Do not run `strip_metadata` on text that is not HTML.
+
+**`oxide-browser-sh` — real-Chrome fixes (H-07)**
+
+- The `live-browser` tests compile and pass against a real Chrome.
+- **Fixed:** the CDP handler task stopped at the first event it could not decode, which cancelled every
+  later call. It now logs and continues.
+- **Fixed:** `aria-label` is used as the accessible name for every role.
+- **Fixed:** `ChromiumBackend::launch` gives each browser its own profile folder. Before, two browsers
+  started at the same time shared one profile and the second aborted with a `SingletonLock` error.
+  The folder is removed on drop when possible; Chrome may still hold it, so some can stay in the temp folder.
+- `ChromiumBackend::frame` now works: it returns a backend scoped to a same-origin iframe (nested by name).
+  `navigate`, `screenshot` and XPath are not supported inside a frame; cross-origin frames are not reachable.
+
 ### Security — hardening batch after the independent review (2026-12-12)
 
 Fixes the four high findings and most medium findings of `docs/reviews/2026-12-12-fit-review.md`.

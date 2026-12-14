@@ -32,6 +32,39 @@ pub struct ApiSpec {
     /// The raw spec contents (useful for build.rs or schema files).
     #[serde(default)]
     pub raw_spec: Option<String>,
+    /// gRPC only: the compiled protobuf descriptors the generated crate
+    /// builds its `prost`/`tonic` types from. `None` for other kinds and for
+    /// hand-built gRPC specs (those fall back to compiling `raw_spec` with
+    /// `protoc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ProtoBundle>,
+}
+
+/// Compiled protobuf descriptors plus the names needed to refer to the
+/// types `prost-build` generates from them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtoBundle {
+    /// An encoded `google.protobuf.FileDescriptorSet` holding the spec file
+    /// and everything it imports.
+    pub descriptor_set: Vec<u8>,
+    /// Rust module path of the spec's own package inside the generated
+    /// module tree (`google::pubsub::v1`; empty for a file without a
+    /// `package`). `None` when the package defines no message, enum or
+    /// service, so no module is generated for it.
+    pub package_module: Option<String>,
+    /// Where each entry of [`ApiSpec::types`] lives in the generated module
+    /// tree.
+    pub type_paths: Vec<ProtoTypePath>,
+}
+
+/// Maps one IR type name to the Rust path of its `prost` type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtoTypePath {
+    /// The IR type name (see [`TypeDef::name`]).
+    pub name: String,
+    /// Path from the root of the generated module tree, for example
+    /// `google::pubsub::v1::pubsub_message::Attributes`.
+    pub path: String,
 }
 
 /// The format of the original API specification.

@@ -59,8 +59,8 @@ pub fn render(spec: &ApiSpec) -> String {
     writeln!(out, "    }};").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "    match cli.command {{").unwrap();
-    for op in &spec.operations {
-        render_match_arm(&mut out, op);
+    for (op, variant) in spec.operations.iter().zip(command_variants(spec)) {
+        render_match_arm(&mut out, op, &variant);
     }
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    Ok(())").unwrap();
@@ -77,13 +77,12 @@ pub fn render(spec: &ApiSpec) -> String {
 fn render_command_enum(out: &mut String, spec: &ApiSpec) {
     writeln!(out, "#[derive(Subcommand, Debug)]").unwrap();
     writeln!(out, "enum Command {{").unwrap();
-    for op in &spec.operations {
+    for (op, variant) in spec.operations.iter().zip(command_variants(spec)) {
         if let Some(desc) = &op.description {
             for line in doc_lines(desc) {
                 writeln!(out, "    /// {line}").unwrap();
             }
         }
-        let variant = pascal_ident(&op.original_id);
         writeln!(out, "    {variant} {{").unwrap();
         for p in &op.params {
             render_arg(out, p);
@@ -126,8 +125,26 @@ fn render_arg(out: &mut String, p: &Param) {
     writeln!(out, "        {}: {},", p.name, ty).unwrap();
 }
 
-fn render_match_arm(out: &mut String, op: &Operation) {
-    let variant = pascal_ident(&op.original_id);
+/// One `Command` variant name per operation, in order. Two operation ids
+/// can give the same PascalCase name; later ones get a number.
+fn command_variants(spec: &ApiSpec) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    spec.operations
+        .iter()
+        .map(|op| {
+            let base = safe::plain_ident(&pascal_ident(&op.original_id));
+            let mut name = base.clone();
+            let mut n = 2usize;
+            while !taken.insert(name.clone()) {
+                name = format!("{base}{n}");
+                n += 1;
+            }
+            name
+        })
+        .collect()
+}
+
+fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
     let bindings = op
         .params
         .iter()

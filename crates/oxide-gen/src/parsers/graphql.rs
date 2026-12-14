@@ -8,12 +8,15 @@
 //! * Object type definitions  → Rust struct
 //! * Input object definitions → Rust struct
 //! * Enum type definitions    → Rust enum
-//! * Scalar type definitions  → Rust alias to `String`
+//! * Interface definitions    → Rust struct with the shared fields
+//! * Union definitions        → Rust alias to `serde_json::Value`
+//! * Custom scalar definitions → Rust alias to `serde_json::Value`
 //! * Fields on the `Query` and `Mutation` types → [`Operation`]s with
 //!   [`Protocol::GraphQl`] and HTTP `POST /graphql`.
 //!
-//! Unions, interfaces, and directives are recognised but emit no IR; their
-//! fields fall back to `serde_json::Value`.
+//! Directives, `schema` blocks and type extensions emit no IR. A reference
+//! to a type that is not defined falls back to `serde_json::Value` when the
+//! crate is emitted.
 
 use apollo_parser::cst::{
     self, CstNode, Definition, FieldDefinition, InputValueDefinition, Type as GqlType,
@@ -112,12 +115,31 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
                 {
                     continue;
                 }
+                // A custom scalar can be any JSON value on the wire.
                 types.push(TypeDef::Alias {
                     name: pascal_ident(&name),
-                    target: scalar_to_rust(&name),
+                    target: "serde_json::Value".into(),
                 });
             }
-            _ => {} // interfaces, unions, directives, fragments: skipped for now
+            Definition::InterfaceTypeDefinition(iface) => {
+                // The fields every implementing type shares. Which concrete
+                // type a value has is not represented.
+                let name = node_name(iface.name());
+                types.push(TypeDef::Struct {
+                    name: pascal_ident(&name),
+                    description: description_of(iface.description()),
+                    fields: object_fields(iface.fields_definition()),
+                });
+            }
+            Definition::UnionTypeDefinition(union) => {
+                // No sum types in the IR: a union value stays raw JSON.
+                let name = node_name(union.name());
+                types.push(TypeDef::Alias {
+                    name: pascal_ident(&name),
+                    target: "serde_json::Value".into(),
+                });
+            }
+            _ => {} // directives, schema definitions, extensions: no IR
         }
     }
 
@@ -131,6 +153,7 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         types,
         operations,
         raw_spec: None,
+        proto: None,
     })
 }
 

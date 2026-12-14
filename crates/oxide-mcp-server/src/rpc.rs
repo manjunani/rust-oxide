@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// JSON-RPC 2.0 request id. Either an integer, a string, or omitted (for
-/// notifications).
+/// JSON-RPC 2.0 id. MCP request ids are an integer or a string; a
+/// notification has no id at all.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum RpcId {
@@ -11,7 +11,8 @@ pub enum RpcId {
     Number(i64),
     /// Stringified id.
     Str(String),
-    /// Null id — protocol calls this a "notification" with no response.
+    /// `null` — only used in an error response to a message whose id could
+    /// not be read. MCP does not allow `null` as a request id.
     Null,
 }
 
@@ -95,6 +96,10 @@ pub mod codes {
     pub const INVALID_PARAMS: i64 = -32602;
     /// Internal error.
     pub const INTERNAL_ERROR: i64 = -32603;
-    /// Tool execution failed.
+    /// Tool execution failed. No longer sent: a failed tool call is
+    /// returned as a `tools/call` result with `isError: true`.
     pub const TOOL_FAILED: i64 = -32000;
+    /// The request named a protocol version the server does not support
+    /// (MCP 2026-07-28).
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 }

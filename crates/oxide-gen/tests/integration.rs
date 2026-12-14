@@ -19,6 +19,18 @@ fn fixture(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
+/// `cargo test` for a generated crate. Each generated crate builds into its
+/// own `target/` by default; set `OXIDE_GEN_NESTED_TARGET_DIR` to make them
+/// share one directory (saves disk and build time).
+fn cargo_test_in(dir: &Path) -> std::process::ExitStatus {
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.arg("test").current_dir(dir);
+    if let Some(target) = std::env::var_os("OXIDE_GEN_NESTED_TARGET_DIR") {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
+    cmd.status().expect("failed to execute cargo test")
+}
+
 fn assert_syntactically_valid_rust(path: &Path) {
     let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     if let Err(e) = syn::parse_file(&raw) {
@@ -144,11 +156,7 @@ fn generates_graphql_crate() {
     }
 
     // Compile and run the generated smoke test.
-    let status = std::process::Command::new("cargo")
-        .arg("test")
-        .current_dir(tmp.path())
-        .status()
-        .expect("failed to execute cargo test");
+    let status = cargo_test_in(tmp.path());
     assert!(
         status.success(),
         "cargo test in generated GraphQL crate failed"
@@ -175,6 +183,7 @@ fn generates_grpc_crate() {
         "module.json",
         "build.rs",
         "proto/schema.proto",
+        "proto/descriptor.bin",
         "tests/smoke.rs",
     ] {
         let p = tmp.path().join(name);
@@ -192,13 +201,15 @@ fn generates_grpc_crate() {
     assert!(lib_src.contains("pub use proto::SayResponse;"));
     assert!(lib_src.contains("pub async fn say"));
     assert!(lib_src.contains("EchoClient::connect"));
+    // Comments in the `.proto` become doc comments on the client methods.
+    assert!(lib_src.contains("/// Echo a single message back to the caller."));
+    // The build script compiles the embedded descriptors, so the generated
+    // crate needs no `protoc`.
+    let build = std::fs::read_to_string(tmp.path().join("build.rs")).unwrap();
+    assert!(build.contains("compile_fds"));
 
     // Compile and run the generated smoke test.
-    let status = std::process::Command::new("cargo")
-        .arg("test")
-        .current_dir(tmp.path())
-        .status()
-        .expect("failed to execute cargo test");
+    let status = cargo_test_in(tmp.path());
     assert!(status.success(), "cargo test in generated crate failed");
 }
 

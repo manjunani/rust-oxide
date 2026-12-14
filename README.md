@@ -156,7 +156,7 @@ spec file ──► parser ──► ApiSpec (IR) ──► emitters ──► c
 |--------|------------------|-------|
 | OpenAPI 3.x | [`openapiv3`] 2.x | JSON or YAML; handles primitives, refs, arrays, object schemas, path/query/body/header parameters |
 | GraphQL SDL | [`apollo-parser`] 0.8 | Walks the CST; emits structs for object/input types, enums for enum types, ops for `Query` / `Mutation` fields |
-| gRPC `.proto` | hand-rolled | proto3-subset parser; supports `message`, `service`, `rpc`, scalars, `repeated` |
+| gRPC `.proto` | `protox` | compiled to a descriptor set; proto2 and proto3, imports (`--proto-include`), `oneof`, `map`, nested types, enums |
 
 All three normalize to a common `ApiSpec` IR (`crates/oxide-gen/src/ir.rs`).
 
@@ -277,6 +277,7 @@ Provider-agnostic chat client + prompt templates + LLM-driven healing for `oxide
 | Component | File | Responsibility |
 |-----------|------|----------------|
 | Client | `client.rs` | `LlmClient` async trait; `OpenAiClient` HTTP impl for any OpenAI-compatible `/v1/chat/completions`; `MockLlmClient` with a canned-response queue + call log for tests |
+| Anthropic client | `anthropic.rs` | `AnthropicClient`: the native Anthropic Messages API behind the same `LlmClient` trait (system prompt, tool use, streaming, usage). Tested against a mock server only |
 | Prompts | `prompts.rs` | `PromptTemplate::{HealingSelector, ErrorAnalysis, Summarize}` with stable system messages and a `Renderable` trait for input substitution. Healing + error-analysis templates auto-request `response_format: json_object` |
 | Healing | `healing.rs` | `LlmHealing` implements `oxide_browser_sh::HealingStrategy` — truncates HTML, builds a healing prompt, parses the LLM's JSON, returns a new `Selector`. Falls back to `DefaultHealing` on any LLM error or unparseable response |
 | Summarisation | `summarize.rs` | `Summarizer` wraps the summarise prompt with optional focus question + word budget |
@@ -369,14 +370,16 @@ Stated plainly so nobody builds on a guarantee that is not there.
 | Bus access control (`oxide-k`) | On a guarded bus (`MessageBus::guarded()`, `Kernel::in_memory_guarded()`) every publish needs a token issued by the `BusAuthority` and bound to its holder | The default bus (`MessageBus::new()`, `Kernel::in_memory()`) is still unguarded; delivery is broadcast, so every subscriber reads every message; the bundled modules are not yet wired for a guarded bus |
 | Generated CLIs and `CliTool` (`oxide-gen`, `oxide-mcp-server`) | Run as child processes with a timeout that kills the child, a cleared environment plus a small allowlist, capped output, and only schema-declared flags | No OS sandbox: a tool has the full file and network rights of the user that started the server |
 | MCP network transports (`oxide-mcp-server`, features `sse`, `websocket`) | Loopback bind by default, `Origin` check, optional bearer token | No TLS, no `Host` header check; put a reverse proxy in front for anything beyond localhost |
+| MCP protocol (`oxide-mcp-server`) | stdio server with version negotiation and tools; checked requirement by requirement in [`docs/mcp-conformance.md`](./docs/mcp-conformance.md) | No Streamable HTTP transport, OAuth, resources, prompts, cancellation or progress; not yet run against the official MCP inspector |
+| Compression (`oxide-compress`) | Measured before/after sizes in [`docs/compress-benchmarks.md`](./docs/compress-benchmarks.md) | Token counts are estimates, not a real tokenizer; `strip_metadata` removes angle-bracket placeholders such as `<service-name>` from plain text |
 | Mesh and bus bridge (`oxide-mesh`) | Optional mutual TLS; the bridge forwards only what a `BridgePolicy` allowlists; frame size cap; duplicate peer ids refused | Plain TCP is unauthenticated (trusted networks only); a peer id is not bound to the client certificate |
 | WASM executor (`oxide-k`, feature `wasmtime-runtime`) | Fuel budget per call and a memory cap; bad guest pointers return an error | Calls are synchronous; no WASI, no per-module capability list |
-| Browser automation (`oxide-browser-sh`) | `navigate` takes `http` and `https` only unless a scheme is opted in; page HTML is fenced as untrusted data in the healing prompt and the model reply is validated | Redirects and private-network hosts are not blocked; a healed CSS selector can still point at any element |
+| Browser automation (`oxide-browser-sh`) | `navigate` takes `http` and `https` only unless a scheme is opted in; page HTML is fenced as untrusted data in the healing prompt and the model reply is validated | Redirects and private-network hosts are not blocked; a healed CSS selector can still point at any element; iframe access is same-origin only |
 | "Kernel" | Module lifecycle, message bus and state registry inside one process | Not an OS kernel: no scheduling, isolation or resource limits |
-| LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint | No native Anthropic Messages API client |
-| gRPC input (`oxide-gen`) | Hand-written parser for a proto3 subset | `oneof`, `map` and `option` lines are skipped, so those fields are missing from the generated types; imports are not followed; proto2 is untested |
+| LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint, and a native Anthropic Messages API client (`AnthropicClient`) | The Anthropic client is tested against a mock server only, not the real API; a tool result cannot yet be sent back through `ChatMessage` |
+| gRPC input (`oxide-gen`) | `.proto` files compiled with `protox` (proto2 and proto3, imports, `oneof`, `map`, nested types, enums); the generated crate builds from an embedded descriptor, no `protoc` needed | A `oneof` becomes several `Option` fields ("exactly one" is not enforced); custom options such as `google.api.http`, extensions and default values are ignored |
 | Schemas (`oxide-gen`) | Primitives, refs, arrays, objects | `oneOf` / `anyOf` and deep refs fall back to `serde_json::Value` |
-| Real-world testing | Unit and integration tests against fixtures and mocks | Not yet run against large public API specs or under load |
+| Real-world testing | Unit and integration tests; `oxide-gen` run on public specs (Petstore, Twilio, Stripe, GitHub REST and GraphQL, googleapis), see [`docs/real-specs.md`](./docs/real-specs.md) | Non-JSON request bodies are dropped (all Stripe operations use form bodies); the GitHub REST crate is too large to check on a laptop and is left to the weekly CI job; nothing is tested under load |
 | Releases | Tag-triggered publish to crates.io, gated on fmt, clippy and tests | Uses a long-lived crates.io token, not trusted publishing |
 
 ## Build & run

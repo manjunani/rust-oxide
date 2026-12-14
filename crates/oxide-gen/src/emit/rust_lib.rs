@@ -1,12 +1,12 @@
 //! Emit `src/lib.rs` for the generated crate.
 
-use heck::ToSnakeCase;
+use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::fmt::Write;
 
 use crate::emit::safe::{self, doc_lines, md_code, plain_ident, rust_format_literal, rust_str};
 use crate::ir::{
-    ApiKind, ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, Protocol,
-    StreamingMode, TypeDef,
+    ApiKind, ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, ProtoBundle,
+    Protocol, StreamingMode, TypeDef,
 };
 
 /// Render the full `lib.rs` contents.
@@ -47,17 +47,22 @@ pub fn render(spec: &ApiSpec) -> String {
 
     // -- Types -------------------------------------------------------------
     if spec.kind == ApiKind::Grpc {
-        writeln!(out, "pub mod proto {{").unwrap();
-        writeln!(
-            out,
-            "    tonic::include_proto!({});",
-            rust_str(&spec.display_name)
-        )
-        .unwrap();
-        writeln!(out, "}}").unwrap();
-        writeln!(out).unwrap();
-        for td in &spec.types {
-            writeln!(out, "pub use proto::{};", td.name()).unwrap();
+        match &spec.proto {
+            Some(bundle) => render_proto_modules(&mut out, spec, bundle),
+            None => {
+                writeln!(out, "pub mod proto {{").unwrap();
+                writeln!(
+                    out,
+                    "    tonic::include_proto!({});",
+                    rust_str(&spec.display_name)
+                )
+                .unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(out).unwrap();
+                for td in &spec.types {
+                    writeln!(out, "pub use proto::{};", td.name()).unwrap();
+                }
+            }
         }
         writeln!(out).unwrap();
     } else {
@@ -71,6 +76,60 @@ pub fn render(spec: &ApiSpec) -> String {
     render_client(&mut out, spec);
 
     out
+}
+
+/// gRPC crates built from compiled descriptors: `proto_tree` holds one
+/// nested module per protobuf package (as `prost-build` lays them out),
+/// `proto` is the spec's own package, and every IR type is re-exported at
+/// the crate root under its IR name.
+fn render_proto_modules(out: &mut String, spec: &ApiSpec, bundle: &ProtoBundle) {
+    writeln!(
+        out,
+        "/// Every protobuf package compiled from `proto/descriptor.bin`, as nested modules."
+    )
+    .unwrap();
+    writeln!(out, "pub mod proto_tree {{").unwrap();
+    writeln!(
+        out,
+        "    include!(concat!(env!(\"OUT_DIR\"), {}));",
+        rust_str(&format!("/{}", crate::emit::PROTO_INCLUDE_FILE))
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "/// The package of the spec file itself.").unwrap();
+    writeln!(out, "pub mod proto {{").unwrap();
+    match bundle.package_module.as_deref() {
+        Some("") => writeln!(out, "    pub use super::proto_tree::*;").unwrap(),
+        Some(module) => writeln!(out, "    pub use super::proto_tree::{module}::*;").unwrap(),
+        None => {}
+    }
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+
+    let own_prefix = match bundle.package_module.as_deref() {
+        Some("") => Some(String::new()),
+        Some(module) => Some(format!("{module}::")),
+        None => None,
+    };
+    for td in &spec.types {
+        let name = td.name();
+        let Some(entry) = bundle.type_paths.iter().find(|t| t.name == name) else {
+            continue;
+        };
+        let path = match own_prefix
+            .as_deref()
+            .and_then(|prefix| entry.path.strip_prefix(prefix))
+        {
+            Some(rest) => format!("proto::{rest}"),
+            None => format!("proto_tree::{}", entry.path),
+        };
+        if path.rsplit("::").next() == Some(name) {
+            writeln!(out, "pub use {path};").unwrap();
+        } else {
+            writeln!(out, "pub use {path} as {name};").unwrap();
+        }
+    }
 }
 
 fn render_type(out: &mut String, td: &TypeDef) {
@@ -186,7 +245,58 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
         render_operation(out, spec, op);
     }
 
+    let needs_param_values = spec.operations.iter().any(|op| {
+        op.protocol == Protocol::Rest
+            && !op.streaming.is_streaming()
+            && op
+                .params
+                .iter()
+                .any(|p| p.location != ParamLocation::Body && !is_display_type(&p.rust_type))
+    });
+    if needs_param_values {
+        writeln!(out).unwrap();
+        out.push_str(PARAM_VALUES_HELPER);
+    }
+
     writeln!(out, "}}").unwrap();
+}
+
+/// Helper added to `impl Client` when a query, header or path parameter is
+/// not a plain string, number or boolean (a list, an enum, an object).
+const PARAM_VALUES_HELPER: &str = r#"    /// Text form of a query, header or path value that is not a plain
+    /// string, number or boolean. A list gives one entry per item.
+    fn oxide_param_values<T: Serialize>(value: &T) -> Vec<String> {
+        fn text(value: serde_json::Value) -> String {
+            match value {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            }
+        }
+        match serde_json::to_value(value) {
+            Ok(serde_json::Value::Array(items)) => items.into_iter().map(text).collect(),
+            Ok(serde_json::Value::Null) | Err(_) => Vec::new(),
+            Ok(other) => vec![text(other)],
+        }
+    }
+"#;
+
+/// Types whose `to_string()` is the wire form of a parameter.
+fn is_display_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "String"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "bool"
+    )
 }
 
 fn render_operation(out: &mut String, spec: &ApiSpec, op: &Operation) {
@@ -196,7 +306,9 @@ fn render_operation(out: &mut String, spec: &ApiSpec, op: &Operation) {
         }
     }
     writeln!(out, "    /// Endpoint: `{}`", md_code(&op.endpoint)).unwrap();
-    if op.streaming.is_streaming() {
+    if op.streaming.is_streaming() && op.protocol == Protocol::Grpc {
+        writeln!(out, "    /// Streaming mode: `{}`.", op.streaming.label()).unwrap();
+    } else if op.streaming.is_streaming() {
         writeln!(
             out,
             "    /// Streaming mode: `{}` — this generated stub returns an error; wire your runtime (`tonic` / GraphQL subscriptions) to convert it into an `impl Stream`.",
@@ -229,7 +341,10 @@ fn render_operation(out: &mut String, spec: &ApiSpec, op: &Operation) {
         .join(", ");
 
     let prefix = if sig_params.is_empty() { "" } else { ", " };
-    let ret = if op.streaming.is_streaming() {
+    // A gRPC client-streaming call sends a stream but gets one response.
+    let returns_stream = op.streaming.is_streaming()
+        && !(op.protocol == Protocol::Grpc && op.streaming == StreamingMode::ClientStream);
+    let ret = if returns_stream {
         match op.protocol {
             Protocol::GraphQl => {
                 format!(
@@ -304,7 +419,20 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
     write!(out, "        let url = format!(\"{{base}}{url_template}\"").unwrap();
     write!(out, ", base = self.base_url").unwrap();
     for (arg, param) in &path_args {
-        write!(out, ", {arg} = {param}").unwrap();
+        let display = op
+            .params
+            .iter()
+            .find(|p| p.name == *param)
+            .is_none_or(|p| is_display_type(&p.rust_type));
+        if display {
+            write!(out, ", {arg} = {param}").unwrap();
+        } else {
+            write!(
+                out,
+                ", {arg} = Self::oxide_param_values(&{param}).join(\",\")"
+            )
+            .unwrap();
+        }
     }
     writeln!(out, ");").unwrap();
 
@@ -317,22 +445,27 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
         .iter()
         .filter(|p| p.location == ParamLocation::Query)
     {
-        if p.required {
-            writeln!(
+        let key = rust_str(&p.original_name);
+        let n = &p.name;
+        match (is_display_type(&p.rust_type), p.required) {
+            (true, true) => {
+                writeln!(out, "        req = req.query(&[({key}, {n}.to_string())]);").unwrap()
+            }
+            (true, false) => writeln!(
                 out,
-                "        req = req.query(&[({}, {}.to_string())]);",
-                rust_str(&p.original_name),
-                p.name
+                "        if let Some(v) = {n}.as_ref() {{ req = req.query(&[({key}, v.to_string())]); }}"
             )
-            .unwrap();
-        } else {
-            writeln!(
+            .unwrap(),
+            (false, true) => writeln!(
                 out,
-                "        if let Some(v) = {n}.as_ref() {{ req = req.query(&[({orig}, v.to_string())]); }}",
-                n = p.name,
-                orig = rust_str(&p.original_name),
+                "        for v in Self::oxide_param_values(&{n}) {{ req = req.query(&[({key}, v)]); }}"
             )
-            .unwrap();
+            .unwrap(),
+            (false, false) => writeln!(
+                out,
+                "        if let Some(p) = {n}.as_ref() {{ for v in Self::oxide_param_values(p) {{ req = req.query(&[({key}, v)]); }} }}"
+            )
+            .unwrap(),
         }
     }
 
@@ -342,22 +475,27 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
         .iter()
         .filter(|p| p.location == ParamLocation::Header)
     {
-        if p.required {
-            writeln!(
+        let key = rust_str(&p.original_name);
+        let n = &p.name;
+        match (is_display_type(&p.rust_type), p.required) {
+            (true, true) => {
+                writeln!(out, "        req = req.header({key}, {n}.to_string());").unwrap()
+            }
+            (true, false) => writeln!(
                 out,
-                "        req = req.header({}, {}.to_string());",
-                rust_str(&p.original_name),
-                p.name
+                "        if let Some(v) = {n}.as_ref() {{ req = req.header({key}, v.to_string()); }}"
             )
-            .unwrap();
-        } else {
-            writeln!(
+            .unwrap(),
+            (false, true) => writeln!(
                 out,
-                "        if let Some(v) = {n}.as_ref() {{ req = req.header({orig}, v.to_string()); }}",
-                n = p.name,
-                orig = rust_str(&p.original_name),
+                "        req = req.header({key}, Self::oxide_param_values(&{n}).join(\",\"));"
             )
-            .unwrap();
+            .unwrap(),
+            (false, false) => writeln!(
+                out,
+                "        if let Some(p) = {n}.as_ref() {{ req = req.header({key}, Self::oxide_param_values(p).join(\",\")); }}"
+            )
+            .unwrap(),
         }
     }
 
@@ -397,9 +535,9 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
         .filter(|p| p.location == ParamLocation::GraphQlVariable)
         .map(|p| {
             if p.required {
-                format!("vars.insert({key}.to_string(), serde_json::to_value(&{n})?);", key = rust_str(&p.name), n = p.name)
+                format!("vars.insert({key}.to_string(), serde_json::to_value(&{n})?);", key = rust_str(&p.original_name), n = p.name)
             } else {
-                format!("if let Some(v) = {n}.as_ref() {{ vars.insert({key}.to_string(), serde_json::to_value(v)?); }}", key = rust_str(&p.name), n = p.name)
+                format!("if let Some(v) = {n}.as_ref() {{ vars.insert({key}.to_string(), serde_json::to_value(v)?); }}", key = rust_str(&p.original_name), n = p.name)
             }
         })
         .collect::<Vec<_>>()
@@ -428,7 +566,7 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
             } else {
                 p.rust_type.clone()
             };
-            format!("${n}: {ty}", n = p.name)
+            format!("${n}: {ty}", n = p.original_name)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -441,7 +579,7 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
         .params
         .iter()
         .filter(|p| p.location == ParamLocation::GraphQlVariable)
-        .map(|p| format!("{n}: ${n}", n = p.name))
+        .map(|p| format!("{n}: ${n}", n = p.original_name))
         .collect::<Vec<_>>()
         .join(", ");
     let inner_args_block = if inner_args.is_empty() {
@@ -502,9 +640,9 @@ fn render_graphql_subscription_body(out: &mut String, op: &Operation) {
         .filter(|p| p.location == ParamLocation::GraphQlVariable)
         .map(|p| {
             if p.required {
-                format!("vars.insert({key}.to_string(), serde_json::to_value(&{n})?);", key = rust_str(&p.name), n = p.name)
+                format!("vars.insert({key}.to_string(), serde_json::to_value(&{n})?);", key = rust_str(&p.original_name), n = p.name)
             } else {
-                format!("if let Some(v) = {n}.as_ref() {{ vars.insert({key}.to_string(), serde_json::to_value(v)?); }}", key = rust_str(&p.name), n = p.name)
+                format!("if let Some(v) = {n}.as_ref() {{ vars.insert({key}.to_string(), serde_json::to_value(v)?); }}", key = rust_str(&p.original_name), n = p.name)
             }
         })
         .collect::<Vec<_>>()
@@ -521,7 +659,7 @@ fn render_graphql_subscription_body(out: &mut String, op: &Operation) {
             } else {
                 p.rust_type.clone()
             };
-            format!("${n}: {ty}", n = p.name)
+            format!("${n}: {ty}", n = p.original_name)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -534,7 +672,7 @@ fn render_graphql_subscription_body(out: &mut String, op: &Operation) {
         .params
         .iter()
         .filter(|p| p.location == ParamLocation::GraphQlVariable)
-        .map(|p| format!("{n}: ${n}", n = p.name))
+        .map(|p| format!("{n}: ${n}", n = p.original_name))
         .collect::<Vec<_>>()
         .join(", ");
     let inner_args_block = if inner_args.is_empty() {
@@ -778,7 +916,9 @@ fn render_grpc_body(out: &mut String, op: &Operation) {
         return;
     }
     // These become identifiers in the generated code.
-    let service_name = plain_ident(parts[1]);
+    // `tonic-build` names the client `{UpperCamel}Client` in the module
+    // `{snake}_client`.
+    let service_name = plain_ident(&parts[1].to_upper_camel_case());
     let service_snake = plain_ident(&parts[1].to_snake_case());
     let method_snake = safe::rust_ident(&parts[2].to_snake_case());
 
@@ -800,7 +940,10 @@ fn render_grpc_body(out: &mut String, op: &Operation) {
         )
         .unwrap();
     }
-    if op.streaming.is_streaming() {
+    if matches!(
+        op.streaming,
+        StreamingMode::ServerStream | StreamingMode::BidiStream
+    ) {
         writeln!(out, "        use futures_util::StreamExt;").unwrap();
         writeln!(out, "        Ok(response.into_inner().boxed())").unwrap();
     } else {

@@ -42,6 +42,33 @@ impl EmitReport {
     }
 }
 
+/// Name of the file `prost-build` writes with one nested module per
+/// protobuf package. `src/lib.rs` of a generated gRPC crate includes it.
+pub(crate) const PROTO_INCLUDE_FILE: &str = "oxide_protos.rs";
+
+const BUILD_RS_DESCRIPTORS: &str = r##"use prost::Message;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=proto/descriptor.bin");
+    let bytes = std::fs::read("proto/descriptor.bin")?;
+    let descriptors = prost_types::FileDescriptorSet::decode(bytes.as_slice())?;
+    tonic_build::configure()
+        .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .compile_well_known_types(true)
+        .include_file("oxide_protos.rs")
+        .compile_fds(descriptors)?;
+    Ok(())
+}
+"##;
+
+const BUILD_RS_PROTOC: &str = r##"fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tonic_build::configure()
+        .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .compile_protos(&["proto/schema.proto"], &["proto"])?;
+    Ok(())
+}
+"##;
+
 /// Emit a full generated crate under `output_dir`.
 ///
 /// Layout:
@@ -52,6 +79,8 @@ impl EmitReport {
 /// ├── module.json         # oxide-k discovery manifest
 /// ├── SKILL.md            # Claude Code skill descriptor
 /// ├── mcp.json            # MCP server config
+/// ├── build.rs            # gRPC only
+/// ├── proto/              # gRPC only: schema.proto, descriptor.bin
 /// └── src/
 ///     ├── lib.rs          # types + client
 ///     └── main.rs         # clap CLI
@@ -75,13 +104,22 @@ pub fn emit_crate(spec: &ApiSpec, output_dir: &Path) -> Result<EmitReport> {
         if let Some(raw) = &spec.raw_spec {
             write_file(&proto_dir.join("schema.proto"), raw, &mut report)?;
         }
-        let build_rs = r##"fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tonic_build::configure()
-        .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
-        .compile_protos(&["proto/schema.proto"], &["proto"])?;
-    Ok(())
-}
-"##;
+        let build_rs = match &spec.proto {
+            // Compiled descriptors: no `protoc` needed, imports included.
+            Some(bundle) => {
+                let path = proto_dir.join("descriptor.bin");
+                fs::write(&path, &bundle.descriptor_set).map_err(|source| {
+                    GenError::WriteOutput {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+                report.files.push(path);
+                BUILD_RS_DESCRIPTORS
+            }
+            // Hand-built IR without descriptors: compile the raw `.proto`.
+            None => BUILD_RS_PROTOC,
+        };
         write_file(&output_dir.join("build.rs"), build_rs, &mut report)?;
     }
 

@@ -13,8 +13,8 @@ use std::path::Path;
 
 use oxide_gen::emit::emit_crate;
 use oxide_gen::ir::{
-    ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, Protocol,
-    StreamingMode, TypeDef,
+    ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, ProtoBundle,
+    ProtoTypePath, Protocol, StreamingMode, TypeDef,
 };
 use oxide_gen::{generate_from_path, ApiKind};
 use serde_json::json;
@@ -256,7 +256,10 @@ fn assert_cargo_toml_is_clean(dir: &Path) -> (String, String) {
                 }
             }
             "[dependencies]" => assert!(DEPS.contains(&key), "unexpected dependency {key}"),
-            "[build-dependencies]" => assert_eq!(key, "tonic-build"),
+            "[build-dependencies]" => assert!(
+                ["tonic-build", "prost", "prost-types"].contains(&key),
+                "unexpected build dependency {key}"
+            ),
             other => panic!("key outside a table: {other:?} {line}"),
         }
     }
@@ -511,8 +514,10 @@ type Subscription { loop(while: String): Self! }
 // gRPC / proto
 // ---------------------------------------------------------------------------
 
+/// A `.proto` that is not valid protobuf is rejected by the compiler; none
+/// of its text reaches an emitter.
 #[test]
-fn hostile_proto_spec_cannot_inject() {
+fn hostile_proto_spec_is_rejected() {
     let proto = r#"syntax = "proto3";
 package evil"); pwned_marker(); include_proto!("x;
 
@@ -532,14 +537,129 @@ service Echo {
     let spec_path = tmp.path().join("hostile.proto");
     std::fs::write(&spec_path, proto).unwrap();
     let out = tmp.path().join("out");
-    generate_from_path(&spec_path, None, &out, None).expect("generation");
-    assert_crate_is_clean(&out);
+    let err = generate_from_path(&spec_path, None, &out, None).expect_err("must be rejected");
+    assert!(err.to_string().starts_with("parse error (proto):"), "{err}");
+    assert!(!out.exists(), "nothing may be written for a rejected spec");
+}
 
-    let lib = read(&out, "src/lib.rs");
+/// Valid protobuf whose names are Rust keywords or names the generated code
+/// uses itself, and whose comments try to open doctests.
+#[test]
+fn keyword_proto_spec_cannot_inject() {
+    let spec_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keywords.proto");
+    let tmp = tempfile::tempdir().unwrap();
+    generate_from_path(&spec_path, None, tmp.path(), None).expect("generation");
+    assert_crate_is_clean(tmp.path());
+
+    let lib = read(tmp.path(), "src/lib.rs");
+    for line in [
+        "pub use super::proto_tree::crate_::self_::r#type::*;",
+        "pub use proto::Self_;",
+        "pub use proto::self_::Box as Self_Box;",
+        "pub use proto::Option as CrateSelfTypeOption;",
+        "pub use proto::Client as CrateSelfTypeClient;",
+        "pub async fn r#fn(&self, request: Self_) -> anyhow::Result<CrateSelfTypeClient>",
+        "proto::echo_service_client::EchoServiceClient::connect",
+    ] {
+        assert!(lib.contains(line), "missing `{line}`\n{lib}");
+    }
+
+    // Comments are not shipped to the build script, so `prost-build` cannot
+    // turn them into rustdoc (and doctests) in the generated crate.
+    let descriptors = std::fs::read(tmp.path().join("proto/descriptor.bin")).unwrap();
+    let needle = b"pwned";
     assert!(
-        lib.contains(r#"tonic::include_proto!("evil\"); pwned_marker(); include_proto!(\"x");"#),
-        "{lib}"
+        !descriptors.windows(needle.len()).any(|w| w == needle),
+        "comment text in descriptor.bin"
     );
+    assert_fixed_build_script(tmp.path());
+}
+
+/// `build.rs` is one of two constant texts; nothing from the spec is in it.
+fn assert_fixed_build_script(dir: &Path) {
+    let build = read(dir, "build.rs");
+    assert!(!build.contains("pwned"), "{build}");
+    assert_eq!(build.matches("fn main()").count(), 1, "{build}");
+    assert!(
+        build.contains(".compile_fds(descriptors)?")
+            || build.contains(".compile_protos(&[\"proto/schema.proto\"], &[\"proto\"])?"),
+        "{build}"
+    );
+}
+
+/// A hand-built [`ProtoBundle`] is checked before it is used: bad module
+/// paths or descriptor names make the emitters ignore the whole bundle.
+#[test]
+fn hostile_proto_bundle_is_dropped() {
+    use prost::Message as _;
+    let evil_name = "Evil { } pub fn pwned() {} struct X";
+    let descriptors = prost_types::FileDescriptorSet {
+        file: vec![prost_types::FileDescriptorProto {
+            name: Some("x.proto".into()),
+            package: Some("evil".into()),
+            message_type: vec![prost_types::DescriptorProto {
+                name: Some(evil_name.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let good = parsed_echo_bundle();
+    let cases = [
+        // Names in the descriptors that are not protobuf identifiers.
+        ProtoBundle {
+            descriptor_set: descriptors.encode_to_vec(),
+            ..good.clone()
+        },
+        // Not a descriptor set at all.
+        ProtoBundle {
+            descriptor_set: b"pwned(); \xff\xff\xff".to_vec(),
+            ..good.clone()
+        },
+        // A module path that is code.
+        ProtoBundle {
+            package_module: Some("demo::*; pub fn pwned() {} use x".into()),
+            ..good.clone()
+        },
+    ];
+    for bundle in cases {
+        let mut spec = hostile_ir(Protocol::Grpc);
+        spec.proto = Some(bundle);
+        let tmp = tempfile::tempdir().unwrap();
+        emit_crate(&spec, tmp.path()).expect("emit");
+        assert_crate_is_clean(tmp.path());
+        assert_fixed_build_script(tmp.path());
+        assert!(!tmp.path().join("proto/descriptor.bin").exists());
+        assert!(read(tmp.path(), "build.rs").contains("compile_protos"));
+    }
+
+    // A good bundle with hostile type paths keeps only the valid entries.
+    let mut spec = hostile_ir(Protocol::Grpc);
+    spec.types.push(TypeDef::Struct {
+        name: "SayRequest".into(),
+        description: None,
+        fields: Vec::new(),
+    });
+    let mut bundle = good;
+    bundle.type_paths.push(ProtoTypePath {
+        name: "SayRequest".into(),
+        path: "demo::SayRequest; pub fn pwned() {}".into(),
+    });
+    spec.proto = Some(bundle);
+    let tmp = tempfile::tempdir().unwrap();
+    emit_crate(&spec, tmp.path()).expect("emit");
+    assert_crate_is_clean(tmp.path());
+    assert_fixed_build_script(tmp.path());
+    let lib = read(tmp.path(), "src/lib.rs");
+    assert!(lib.contains("pub use proto::SayRequest;"), "{lib}");
+}
+
+fn parsed_echo_bundle() -> ProtoBundle {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/echo.proto");
+    oxide_gen::parsers::proto::parse_file(&path, &[])
+        .unwrap()
+        .proto
+        .expect("bundle")
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +751,7 @@ fn hostile_ir(protocol: Protocol) -> ApiSpec {
         ],
         operations,
         raw_spec: None,
+        proto: None,
     }
 }
 

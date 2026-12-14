@@ -169,7 +169,15 @@ fn synthesize(el: ElementRef<'_>) -> Option<AxNode> {
     };
 
     let role = aria_role.unwrap_or(role);
-    let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    // `aria-label` wins over text content for every role, as in the
+    // accessible-name rules browsers follow (`<button aria-label="Close">×`).
+    let name = attrs
+        .attr("aria-label")
+        .map(str::to_string)
+        .into_iter()
+        .chain(name)
+        .map(|n| n.trim().to_string())
+        .find(|n| !n.is_empty());
     let css_hint = build_css_hint(el);
 
     Some(AxNode {
@@ -312,6 +320,31 @@ mod tests {
             <button id="submit">Sign up</button>
           </form>
         </body></html>"#;
+
+    #[test]
+    fn aria_label_wins_over_text_content() {
+        let tree = AxNode::from_html(
+            r#"<button id="x" aria-label="Close dialog">×</button><button id="y">Save</button>"#,
+        );
+        let by_label = AxQuery::from_selector(&Selector::Role {
+            role: "button".into(),
+            name: Some("Close dialog".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            by_label.find_in(&tree).and_then(|n| n.css_hint.as_deref()),
+            Some("#x")
+        );
+        let by_text = AxQuery::from_selector(&Selector::Role {
+            role: "button".into(),
+            name: Some("Save".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            by_text.find_in(&tree).and_then(|n| n.css_hint.as_deref()),
+            Some("#y")
+        );
+    }
 
     #[test]
     fn synthesizes_basic_roles() {
