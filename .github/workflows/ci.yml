@@ -115,7 +115,12 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install wasm-pack
-        run: cargo install wasm-pack --locked --version 0.15.1
+        run: |
+          # rust-cache may restore ~/.cargo/bin; plain `cargo install` then fails
+          # with "binary already exists". Install only when the version differs.
+          if ! wasm-pack --version 2>/dev/null | grep -qx 'wasm-pack 0.15.1'; then
+            cargo install wasm-pack --locked --version 0.15.1 --force
+          fi
       - name: cargo build (wasm32-unknown-unknown)
         run: cargo build -p oxide-compress --target wasm32-unknown-unknown --release
       - name: wasm-pack build --target web
