@@ -19,7 +19,9 @@
 //! |---|---|
 //! | [`ChatRole::System`] messages | joined with a blank line into the top-level `system` field |
 //! | [`ChatRole::User`] / [`ChatRole::Assistant`] | `messages[]` turns; neighbouring turns of one role are merged |
-//! | [`ChatRole::Tool`] | sent as a `user` turn (see limits below) |
+//! | [`ChatMessage::tool_calls`](crate::client::ChatMessage::tool_calls) on an assistant message | `tool_use` blocks, `arguments` parsed back into `input` |
+//! | [`ChatRole::Tool`] with [`ChatMessage::tool_call_id`](crate::client::ChatMessage::tool_call_id) | a `tool_result` block (with `tool_use_id`) in a `user` turn, ahead of any text |
+//! | [`ChatRole::Tool`] without an id | plain `user` text |
 //! | [`ChatRequest::max_tokens`] | `max_tokens`; the client's default when `None`, because the API requires it |
 //! | [`ChatRequest::tools`] | `tools[]` with `input_schema` (non-streaming calls only) |
 //! | `text` content blocks | [`ChatResponse::content`], concatenated |
@@ -34,11 +36,8 @@
 //! * **`response_format` is not sent.** The API's structured output needs a
 //!   JSON schema, which [`ResponseFormat`](crate::client::ResponseFormat)
 //!   does not carry. Ask for JSON in the prompt instead.
-//! * **Tool results cannot be linked to their call.** A `tool_result` block
-//!   needs the `tool_use_id`, and [`ChatMessage`](crate::client::ChatMessage)
-//!   has no field for it or for the assistant's `tool_use` block. Tool
-//!   definitions go out and tool calls come back; a [`ChatRole::Tool`]
-//!   message is sent as plain `user` text.
+//! * **Tool results are text only.** A `tool_result` carries the message's
+//!   text; images, documents and `is_error` are not sent.
 //! * **The stop reason is not returned**, because [`ChatResponse`] has no
 //!   field for it. A reply with no text and no tool call becomes an error
 //!   that names the stop reason for `refusal`, `max_tokens` and
@@ -294,27 +293,50 @@ impl AnthropicClient {
     /// The JSON body for `request`.
     fn wire_body(&self, request: &ChatRequest, stream: bool) -> Result<Value> {
         let mut system: Vec<&str> = Vec::new();
-        let mut turns: Vec<(&'static str, String)> = Vec::new();
+        // Each turn is a role and its content blocks; neighbouring messages
+        // of one role are merged into one turn.
+        let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
         for message in &request.messages {
-            // The API rejects empty text.
-            if message.content.is_empty() {
-                continue;
-            }
-            let role = match message.role {
+            let (role, blocks) = match message.role {
                 ChatRole::System => {
-                    system.push(&message.content);
+                    if !message.content.is_empty() {
+                        system.push(&message.content);
+                    }
                     continue;
                 }
-                ChatRole::Assistant => "assistant",
-                // No tool_use_id to build a tool_result block from.
-                ChatRole::User | ChatRole::Tool => "user",
-            };
-            match turns.last_mut() {
-                Some((last_role, text)) if *last_role == role => {
-                    text.push_str("\n\n");
-                    text.push_str(&message.content);
+                ChatRole::Assistant => {
+                    let mut blocks = text_block(&message.content);
+                    for call in &message.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": tool_input(&call.arguments)?,
+                        }));
+                    }
+                    ("assistant", blocks)
                 }
-                _ => turns.push((role, message.content.clone())),
+                ChatRole::Tool => match &message.tool_call_id {
+                    Some(id) => {
+                        let mut block = json!({"type": "tool_result", "tool_use_id": id});
+                        if !message.content.is_empty() {
+                            block["content"] = Value::String(message.content.clone());
+                        }
+                        ("user", vec![block])
+                    }
+                    // No call id: nothing to link a tool_result block to.
+                    None => ("user", text_block(&message.content)),
+                },
+                ChatRole::User => ("user", text_block(&message.content)),
+            };
+            // The API rejects empty text, so a message with nothing to say
+            // adds nothing.
+            if blocks.is_empty() {
+                continue;
+            }
+            match turns.last_mut() {
+                Some((last_role, last)) if *last_role == role => last.extend(blocks),
+                _ => turns.push((role, blocks)),
             }
         }
         if turns.is_empty() {
@@ -330,7 +352,7 @@ impl AnthropicClient {
         };
         let messages: Vec<Value> = turns
             .into_iter()
-            .map(|(role, content)| json!({"role": role, "content": content}))
+            .map(|(role, blocks)| json!({"role": role, "content": turn_content(blocks)}))
             .collect();
         let mut body = json!({
             "model": model,
@@ -725,6 +747,45 @@ fn finish(mut state: StreamState) -> StreamState {
     state
 }
 
+/// A one-element text block list, or nothing for empty text (the API
+/// rejects empty text blocks).
+fn text_block(text: &str) -> Vec<Value> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({"type": "text", "text": text})]
+    }
+}
+
+/// The `input` object of a `tool_use` block, from [`ToolCall::arguments`]
+/// (a JSON string). Empty arguments mean `{}`.
+fn tool_input(arguments: &str) -> Result<Value> {
+    if arguments.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        _ => Err(LlmError::Other(anyhow::anyhow!(
+            "anthropic: tool call arguments are not a JSON object"
+        ))),
+    }
+}
+
+/// The `content` of one turn. A turn of text only is sent as one string
+/// (texts joined by a blank line), as before tool blocks existed. A turn with
+/// tool blocks is sent as a block list with the `tool_result` blocks first,
+/// since the API wants them ahead of any text in a user turn.
+fn turn_content(blocks: Vec<Value>) -> Value {
+    if blocks.iter().all(|b| b["type"] == "text") {
+        let texts: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        return Value::String(texts.join("\n\n"));
+    }
+    let (mut results, rest): (Vec<Value>, Vec<Value>) =
+        blocks.into_iter().partition(|b| b["type"] == "tool_result");
+    results.extend(rest);
+    Value::Array(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,14 +1081,15 @@ mod tests {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap();
         assert_eq!(arguments, json!({"location": "Paris", "unit": "c"}));
 
-        // The way back: the crate's Tool message has no call id, so the
-        // result travels as user text after the assistant turn.
+        // A Tool message without a call id (older callers) still travels as
+        // user text after the assistant turn; see
+        // `tool_result_round_trip_uses_tool_use_and_tool_result_blocks` for
+        // the linked form.
         let mut next = request;
         next.messages.push(ChatMessage::assistant("Checking."));
-        next.messages.push(ChatMessage {
-            role: ChatRole::Tool,
-            content: "18 C and sunny".into(),
-        });
+        let mut unlinked = ChatMessage::tool_result("unused", "18 C and sunny");
+        unlinked.tool_call_id = None;
+        next.messages.push(unlinked);
         let body = client.wire_body(&next, false).unwrap();
         assert_eq!(
             body["messages"],
@@ -1043,6 +1105,111 @@ mod tests {
             .unwrap()
             .get("tools")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_result_round_trip_uses_tool_use_and_tool_result_blocks() {
+        // Turn 1 asked for a tool; turn 2 sends the assistant's call and the
+        // result back and gets the final answer.
+        let call = ToolCall {
+            id: "toolu_01".into(),
+            name: "get_weather".into(),
+            arguments: r#"{"location":"Paris"}"#.into(),
+        };
+        let mut request = ChatRequest::simple(DEFAULT_MODEL, "Weather in Paris?");
+        request
+            .messages
+            .push(ChatMessage::assistant_with_tool_calls(
+                "Checking.",
+                vec![call],
+            ));
+        request
+            .messages
+            .push(ChatMessage::tool_result("toolu_01", "18 C and sunny"));
+        request
+            .messages
+            .push(ChatMessage::user("Short answer please."));
+
+        let reply = message_json(
+            json!([{"type": "text", "text": "18 C, sunny."}]),
+            "end_turn",
+        );
+        let (base_url, server) = serve_once("200 OK", "application/json", reply).await;
+        let response = client_for(&base_url).complete(request).await.unwrap();
+        let seen = server.await.unwrap();
+
+        assert_eq!(response.content, "18 C, sunny.");
+        assert_eq!(
+            seen.body["messages"],
+            json!([
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Checking."},
+                    {"type": "tool_use", "id": "toolu_01", "name": "get_weather",
+                     "input": {"location": "Paris"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01",
+                     "content": "18 C and sunny"},
+                    {"type": "text", "text": "Short answer please."},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_blocks_edge_cases() {
+        let client = offline_client();
+        let mut request = ChatRequest::simple(DEFAULT_MODEL, "go");
+        // A call with no text and no arguments; results that arrive before
+        // user text in the same turn still go first.
+        request
+            .messages
+            .push(ChatMessage::assistant_with_tool_calls(
+                "",
+                vec![
+                    ToolCall {
+                        id: "a".into(),
+                        name: "ping".into(),
+                        arguments: String::new(),
+                    },
+                    ToolCall {
+                        id: "b".into(),
+                        name: "ping".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ));
+        request.messages.push(ChatMessage::user("note"));
+        request.messages.push(ChatMessage::tool_result("a", ""));
+        request.messages.push(ChatMessage::tool_result("b", "pong"));
+        let body = client.wire_body(&request, false).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "tool_use", "id": "a", "name": "ping", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "ping", "input": {}},
+            ])
+        );
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!([
+                {"type": "tool_result", "tool_use_id": "a"},
+                {"type": "tool_result", "tool_use_id": "b", "content": "pong"},
+                {"type": "text", "text": "note"},
+            ])
+        );
+        // Arguments that are not a JSON object are refused, not guessed.
+        let mut bad = ChatRequest::simple(DEFAULT_MODEL, "go");
+        bad.messages.push(ChatMessage::assistant_with_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "c".into(),
+                name: "ping".into(),
+                arguments: "[1]".into(),
+            }],
+        ));
+        assert!(client.wire_body(&bad, false).is_err());
     }
 
     #[tokio::test]

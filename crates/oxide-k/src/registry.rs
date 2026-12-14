@@ -5,7 +5,8 @@
 //!
 //! The registry uses SQLite via `sqlx`: in memory ([`StateRegistry::in_memory`])
 //! or a plain file ([`StateRegistry::connect`]). With the `encrypted` Cargo
-//! feature, [`StateRegistry::open_encrypted`] encrypts configuration *values*.
+//! feature, [`StateRegistry::open_encrypted`] encrypts configuration values,
+//! module metadata and the XAI decision log.
 //!
 //! ## Schema
 //!
@@ -23,21 +24,28 @@
 //!
 //! * the **value** of every `config` row written through
 //!   [`StateRegistry::set_config`]. Each ciphertext is bound to its config key
-//!   name, so a value copied onto another key fails to decrypt.
+//!   name, so a value copied onto another key fails to decrypt;
+//! * in the `modules` table: `name`, `version`, `kind`, `state` and
+//!   `description`;
+//! * in the XAI decision log ([`crate::xai`], table `xai_decisions`):
+//!   `action`, `rationale`, `inputs` and `output`.
+//!
+//! Each module and XAI column is bound to its row id and column name, so a
+//! value moved to another row or column fails to decrypt.
 //!
 //! **Not** encrypted, readable by anyone who can read the file:
 //!
-//! * config **key names** and `updated_at` timestamps;
-//! * the whole `modules` table (ids, names, versions, state, descriptions);
-//! * the XAI decision log ([`crate::xai`], table `xai_decisions`), including
-//!   its `rationale`, `inputs` and `output` columns;
+//! * config **key names**, module **ids**, all `updated_at` timestamps;
+//! * XAI `id`, `timestamp`, `actor` and `confidence`;
+//! * module and XAI rows written as plain text before 0.4 (or through a plain
+//!   [`StateRegistry::connect`]) until they are sealed. On an encrypted
+//!   registry such plain values are **refused** on read (they carry no
+//!   authentication, so they could be forged); run
+//!   [`StateRegistry::migrate_plain_rows`] once to seal them;
 //! * any other table an extension creates through [`StateRegistry::pool`].
 //!
-//! These stay plain because they are queried, filtered and ordered in SQL;
-//! encrypting them means changing those queries and the stored format, which
-//! is more than this value-level scheme does. Do not put secrets in module
-//! descriptions or XAI records. For whole-file protection use full-disk
-//! encryption or an encrypted volume.
+//! The plain columns are the ones looked up, filtered or ordered in SQL. For
+//! whole-file protection use full-disk encryption or an encrypted volume.
 //!
 //! Also not covered: an attacker with write access to the file can delete
 //! rows, roll a value back to an older ciphertext of the *same* key, or
@@ -145,8 +153,23 @@ impl RegistryCipher {
         aad
     }
 
+    /// Associated data for a sealed column of a `modules` or `xai_decisions`
+    /// row: `"oxide-k/registry/<domain>/v2\0" ++ row id ++ "\0" ++ column`.
+    fn field_aad(domain: &str, row_id: &str, column: &str) -> Vec<u8> {
+        let mut aad = format!("oxide-k/registry/{domain}/v2\0").into_bytes();
+        aad.extend_from_slice(row_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(column.as_bytes());
+        aad
+    }
+
     /// Encrypt `plaintext` so that it only decrypts under `config_key`.
     fn encrypt(&self, config_key: &str, plaintext: &str) -> anyhow::Result<String> {
+        self.encrypt_with_aad(&Self::aad(config_key), plaintext)
+    }
+
+    /// Encrypt `plaintext` bound to `aad`, in the `v2:` format.
+    fn encrypt_with_aad(&self, aad: &[u8], plaintext: &str) -> anyhow::Result<String> {
         use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
         use base64ct::{Base64Url, Encoding};
 
@@ -157,7 +180,7 @@ impl RegistryCipher {
                 &nonce,
                 Payload {
                     msg: plaintext.as_bytes(),
-                    aad: &Self::aad(config_key),
+                    aad,
                 },
             )
             .map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
@@ -169,6 +192,15 @@ impl RegistryCipher {
 
     /// Decrypt a `v2:` value stored under `config_key`.
     fn decrypt(&self, config_key: &str, stored: &str) -> std::result::Result<String, DecryptError> {
+        self.decrypt_with_aad(&Self::aad(config_key), stored)
+    }
+
+    /// Decrypt a `v2:` value bound to `aad`.
+    fn decrypt_with_aad(
+        &self,
+        aad: &[u8],
+        stored: &str,
+    ) -> std::result::Result<String, DecryptError> {
         use aes_gcm::aead::{Aead, Payload};
 
         let encoded = stored.strip_prefix(V2_PREFIX).ok_or(DecryptError::NotV2)?;
@@ -179,13 +211,13 @@ impl RegistryCipher {
                 aes_gcm::Nonce::from_slice(&nonce),
                 Payload {
                     msg: &ciphertext,
-                    aad: &Self::aad(config_key),
+                    aad,
                 },
             )
             .map_err(|_| {
                 DecryptError::Failed(anyhow::anyhow!(
                     "authentication failed (wrong key, value moved from another \
-                     config key, or corrupted data)"
+                     key or row, or corrupted data)"
                 ))
             })?;
         String::from_utf8(plaintext).map_err(|e| DecryptError::Failed(anyhow::anyhow!("utf8: {e}")))
@@ -242,6 +274,16 @@ pub struct LegacyMigration {
     pub skipped: Vec<String>,
 }
 
+/// Result of [`StateRegistry::migrate_plain_rows`].
+#[cfg(feature = "encrypted")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlainRowMigration {
+    /// Number of `modules` rows in which at least one column was sealed.
+    pub modules: usize,
+    /// Number of `xai_decisions` rows in which at least one column was sealed.
+    pub xai_decisions: usize,
+}
+
 /// A record stored in the `modules` table.
 #[derive(Debug, Clone)]
 pub struct ModuleRecord {
@@ -265,10 +307,10 @@ pub struct ModuleRecord {
 ///
 /// Internally backed by an `sqlx::SqlitePool`. Cheaply cloneable.
 ///
-/// Config values are optionally encrypted at rest with AES-256-GCM when the
-/// registry is opened via [`StateRegistry::open_encrypted`] (requires the
-/// `encrypted` Cargo feature). Module metadata and the XAI log are never
-/// encrypted; see the [module docs](self).
+/// Config values, module metadata and the XAI log are optionally encrypted at
+/// rest with AES-256-GCM when the registry is opened via
+/// [`StateRegistry::open_encrypted`] (requires the `encrypted` Cargo feature);
+/// ids, key names and timestamps stay plain. See the [module docs](self).
 #[derive(Clone)]
 pub struct StateRegistry {
     pool: SqlitePool,
@@ -316,13 +358,14 @@ impl StateRegistry {
         Ok(registry)
     }
 
-    /// Open or create an on-disk registry whose config **values** are
-    /// encrypted.
+    /// Open or create an on-disk registry whose config values, module
+    /// metadata and XAI log are encrypted.
     ///
-    /// Values are AES-256-GCM ciphertext bound to their config key name; the
-    /// key is derived from `key_str` with Argon2id and a random salt stored in
-    /// the file. Config key names, module metadata and the XAI log stay plain
-    /// text; see the [module docs](self) for the full list.
+    /// Values are AES-256-GCM ciphertext bound to their config key name (or
+    /// row id and column); the key is derived from `key_str` with Argon2id
+    /// and a random salt stored in the file. Config key names, module ids,
+    /// XAI actors and timestamps stay plain text; see the
+    /// [module docs](self) for the full list.
     ///
     /// On Unix a file created by this call gets mode `0600`; an existing
     /// file's permissions are left alone.
@@ -451,6 +494,155 @@ impl StateRegistry {
         Ok(report)
     }
 
+    /// Seal plain-text `modules` and `xai_decisions` columns (rows written
+    /// before 0.4, or through a plain [`connect`](Self::connect)) with the
+    /// current scheme. Run it once after upgrading, on a registry opened with
+    /// [`open_encrypted`](Self::open_encrypted).
+    ///
+    /// On an encrypted registry these columns are read only in the `v2:`
+    /// format; a plain value is refused because it is not authenticated.
+    /// This call takes the plain values as they are now, so run it before
+    /// anyone you do not trust could have written to the file: it cannot
+    /// tell a genuine old row from a forged one.
+    ///
+    /// Columns already in the current format are left alone; the
+    /// `xai_decisions` table is skipped if it does not exist. All changes
+    /// happen in one transaction, and a second call changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the registry was not opened with `open_encrypted`, or on
+    /// database errors.
+    #[cfg(feature = "encrypted")]
+    pub async fn migrate_plain_rows(&self) -> Result<PlainRowMigration> {
+        if self.cipher.is_none() {
+            return Err(KernelError::Other(anyhow::anyhow!(
+                "migrate_plain_rows needs a registry opened with open_encrypted"
+            )));
+        }
+
+        let mut report = PlainRowMigration::default();
+        let mut tx = self.pool.begin().await?;
+
+        const MODULE_COLS: [&str; 5] = ["name", "version", "kind", "state", "description"];
+        const XAI_COLS: [&str; 4] = ["action", "rationale", "inputs", "output"];
+        let xai_exists: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'xai_decisions'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let mut tables: Vec<(&str, &str, &[&str])> = vec![("modules", "module", &MODULE_COLS)];
+        if xai_exists.is_some() {
+            tables.push(("xai_decisions", "xai", &XAI_COLS));
+        }
+
+        for (table, domain, columns) in tables {
+            // Table and column names are the constants above, never input.
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT id, {} FROM {table} ORDER BY id",
+                columns.join(", ")
+            )))
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in rows {
+                let id: String = row.try_get("id").map_err(KernelError::Registry)?;
+                let mut changed = false;
+                for &column in columns {
+                    let stored: Option<String> =
+                        row.try_get(column).map_err(KernelError::Registry)?;
+                    let Some(stored) = stored else { continue };
+                    if stored.starts_with(V2_PREFIX) {
+                        continue;
+                    }
+                    let sealed = self.seal(domain, &id, column, stored)?;
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE {table} SET {column} = ?1 WHERE id = ?2"
+                    )))
+                    .bind(sealed)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+                    changed = true;
+                }
+                if changed {
+                    match domain {
+                        "module" => report.modules += 1,
+                        _ => report.xai_decisions += 1,
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Whether this registry encrypts at rest (opened with
+    /// `open_encrypted`).
+    pub fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encrypted")]
+        {
+            self.cipher.is_some()
+        }
+        #[cfg(not(feature = "encrypted"))]
+        {
+            false
+        }
+    }
+
+    /// Encrypt one column value of a `domain` table row (`"module"`,
+    /// `"xai"`), bound to the row id and column name, when the registry is
+    /// encrypted; otherwise return it unchanged.
+    #[cfg_attr(not(feature = "encrypted"), allow(unused_variables))]
+    pub(crate) fn seal(
+        &self,
+        domain: &str,
+        row_id: &str,
+        column: &str,
+        plaintext: String,
+    ) -> Result<String> {
+        #[cfg(feature = "encrypted")]
+        if let Some(cipher) = &self.cipher {
+            let aad = RegistryCipher::field_aad(domain, row_id, column);
+            return cipher.encrypt_with_aad(&aad, &plaintext).map_err(|e| {
+                KernelError::Other(anyhow::anyhow!("{domain} {column} encrypt: {e}"))
+            });
+        }
+        Ok(plaintext)
+    }
+
+    /// Reverse of [`Self::seal`]. On an encrypted registry a value without the
+    /// `v2:` prefix is refused: it carries no authentication, so accepting it
+    /// would let anyone with write access to the file forge a module state or
+    /// an XAI rationale. Rows written as plain text before 0.4 (or through a
+    /// plain `connect`) must be sealed once with
+    /// [`migrate_plain_rows`](Self::migrate_plain_rows).
+    #[cfg_attr(not(feature = "encrypted"), allow(unused_variables))]
+    pub(crate) fn unseal(
+        &self,
+        domain: &str,
+        row_id: &str,
+        column: &str,
+        stored: String,
+    ) -> Result<String> {
+        #[cfg(feature = "encrypted")]
+        if let Some(cipher) = &self.cipher {
+            let aad = RegistryCipher::field_aad(domain, row_id, column);
+            return match cipher.decrypt_with_aad(&aad, &stored) {
+                Ok(plain) => Ok(plain),
+                Err(DecryptError::NotV2) => Err(KernelError::Other(anyhow::anyhow!(
+                    "{domain} {column} for `{row_id}` is not in the current encrypted format \
+                     (plain text, unauthenticated); call \
+                     StateRegistry::migrate_plain_rows() once to seal rows written before 0.4"
+                ))),
+                Err(DecryptError::Failed(e)) => Err(KernelError::Other(anyhow::anyhow!(
+                    "{domain} {column} decrypt for `{row_id}`: {e}"
+                ))),
+            };
+        }
+        Ok(stored)
+    }
+
     /// Read-only access to the underlying `sqlx` pool. Used by the XAI
     /// decision log and other in-kernel extensions that need to manage
     /// additional tables alongside the core registry schema.
@@ -498,8 +690,16 @@ impl StateRegistry {
     /// Insert or update a module's metadata.
     pub async fn upsert_module(&self, metadata: &ModuleMetadata, state: ModuleState) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let kind = serde_json::to_string(&metadata.kind)?;
-        let state_str = serde_json::to_string(&state)?;
+        let id = metadata.id.as_str();
+        let name = self.seal("module", id, "name", metadata.name.clone())?;
+        let version = self.seal("module", id, "version", metadata.version.clone())?;
+        let kind = self.seal("module", id, "kind", serde_json::to_string(&metadata.kind)?)?;
+        let state_str = self.seal("module", id, "state", serde_json::to_string(&state)?)?;
+        let description = metadata
+            .description
+            .clone()
+            .map(|d| self.seal("module", id, "description", d))
+            .transpose()?;
 
         sqlx::query(
             r#"
@@ -514,12 +714,12 @@ impl StateRegistry {
                 updated_at  = excluded.updated_at
             "#,
         )
-        .bind(&metadata.id)
-        .bind(&metadata.name)
-        .bind(&metadata.version)
+        .bind(id)
+        .bind(name)
+        .bind(version)
         .bind(kind)
         .bind(state_str)
-        .bind(metadata.description.as_deref())
+        .bind(description)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -529,7 +729,7 @@ impl StateRegistry {
 
     /// Update only the state column for a given module.
     pub async fn set_module_state(&self, id: &str, state: ModuleState) -> Result<()> {
-        let state_str = serde_json::to_string(&state)?;
+        let state_str = self.seal("module", id, "state", serde_json::to_string(&state)?)?;
         let now = Utc::now().to_rfc3339();
         let res = sqlx::query("UPDATE modules SET state = ?1, updated_at = ?2 WHERE id = ?3")
             .bind(state_str)
@@ -553,7 +753,7 @@ impl StateRegistry {
         .fetch_optional(&self.pool)
         .await?;
 
-        row.map(row_to_module_record).transpose()
+        row.map(|r| self.row_to_module_record(r)).transpose()
     }
 
     /// List all module records.
@@ -564,7 +764,9 @@ impl StateRegistry {
         .fetch_all(&self.pool)
         .await?;
 
-        rows.into_iter().map(row_to_module_record).collect()
+        rows.into_iter()
+            .map(|r| self.row_to_module_record(r))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -665,6 +867,38 @@ impl StateRegistry {
         }
     }
 
+    /// Decode a `modules` row, decrypting the sealed columns.
+    fn row_to_module_record(&self, row: sqlx::sqlite::SqliteRow) -> Result<ModuleRecord> {
+        let id: String = row.try_get("id").map_err(KernelError::Registry)?;
+        let column = |name: &str| -> Result<String> {
+            let stored: String = row.try_get(name).map_err(KernelError::Registry)?;
+            self.unseal("module", &id, name, stored)
+        };
+        let kind = column("kind")?;
+        let state = column("state")?;
+        let name = column("name")?;
+        let version = column("version")?;
+        let description: Option<String> =
+            row.try_get("description").map_err(KernelError::Registry)?;
+        let description = description
+            .map(|d| self.unseal("module", &id, "description", d))
+            .transpose()?;
+        let updated_at: String = row.try_get("updated_at").map_err(KernelError::Registry)?;
+        let updated_at = DateTime::parse_from_rfc3339(&updated_at)
+            .map_err(|e| KernelError::Other(anyhow::anyhow!("invalid updated_at: {e}")))?
+            .with_timezone(&Utc);
+
+        Ok(ModuleRecord {
+            kind: serde_json::from_str(&kind)?,
+            state: serde_json::from_str(&state)?,
+            name,
+            version,
+            description,
+            updated_at,
+            id,
+        })
+    }
+
     /// Delete a configuration value. Returns `true` if a row was removed.
     pub async fn delete_config(&self, key: &str) -> Result<bool> {
         let res = sqlx::query("DELETE FROM config WHERE key = ?1")
@@ -712,26 +946,6 @@ async fn load_or_create_salt(pool: &SqlitePool) -> Result<Vec<u8>> {
     Ok(salt)
 }
 
-fn row_to_module_record(row: sqlx::sqlite::SqliteRow) -> Result<ModuleRecord> {
-    let kind: String = row.try_get("kind").map_err(KernelError::Registry)?;
-    let state: String = row.try_get("state").map_err(KernelError::Registry)?;
-    let updated_at: String = row.try_get("updated_at").map_err(KernelError::Registry)?;
-
-    let updated_at = DateTime::parse_from_rfc3339(&updated_at)
-        .map_err(|e| KernelError::Other(anyhow::anyhow!("invalid updated_at: {e}")))?
-        .with_timezone(&Utc);
-
-    Ok(ModuleRecord {
-        id: row.try_get("id").map_err(KernelError::Registry)?,
-        name: row.try_get("name").map_err(KernelError::Registry)?,
-        version: row.try_get("version").map_err(KernelError::Registry)?,
-        kind: serde_json::from_str(&kind)?,
-        state: serde_json::from_str(&state)?,
-        description: row.try_get("description").map_err(KernelError::Registry)?,
-        updated_at,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Encrypted-registry tests (feature = "encrypted")
 // ---------------------------------------------------------------------------
@@ -763,6 +977,256 @@ mod encrypted_tests {
             .unwrap();
         let v2: String = reg2.get_config("api_token").await.unwrap();
         assert_eq!(v2, "my-super-secret-token");
+    }
+
+    /// S-22: module metadata and the XAI log are encrypted at rest on an
+    /// encrypted registry: the secrets are absent from the raw columns and
+    /// from the database file, and read back intact.
+    #[tokio::test]
+    async fn module_metadata_and_xai_log_are_encrypted_at_rest() {
+        use crate::xai::{Decision, DecisionLog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reg.db");
+        let path = path.to_str().unwrap();
+        let meta = ModuleMetadata {
+            id: "vault".into(),
+            name: "Vault NAME-SECRET".into(),
+            version: "9.9.9-VERSION-SECRET".into(),
+            kind: ModuleKind::Native,
+            description: Some("DESCRIPTION-SECRET".into()),
+        };
+        let decision = Decision::new("healer", "ACTION-SECRET", "RATIONALE-SECRET")
+            .with_inputs(serde_json::json!({"k": "INPUTS-SECRET"}))
+            .with_output(serde_json::json!({"k": "OUTPUT-SECRET"}));
+        {
+            let reg = StateRegistry::open_encrypted(path, "s3cr3t-key")
+                .await
+                .unwrap();
+            assert!(reg.is_encrypted());
+            reg.upsert_module(&meta, ModuleState::Loaded).await.unwrap();
+            reg.set_module_state("vault", ModuleState::Running)
+                .await
+                .unwrap();
+            let log = DecisionLog::open(&reg).await.unwrap();
+            log.log(&decision).await.unwrap();
+
+            // Raw columns are ciphertext.
+            let row = sqlx::query("SELECT name, version, kind, state, description FROM modules")
+                .fetch_one(reg.pool())
+                .await
+                .unwrap();
+            for col in ["name", "version", "kind", "state", "description"] {
+                let v: String = row.get(col);
+                assert!(v.starts_with("v2:"), "modules.{col} is plain: {v}");
+            }
+            let row = sqlx::query("SELECT action, rationale, inputs, output FROM xai_decisions")
+                .fetch_one(reg.pool())
+                .await
+                .unwrap();
+            for col in ["action", "rationale", "inputs", "output"] {
+                let v: String = row.get(col);
+                assert!(v.starts_with("v2:"), "xai_decisions.{col} is plain: {v}");
+            }
+            reg.pool().close().await;
+        }
+
+        // No secret appears anywhere in the file (or a leftover journal).
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("-SECRET"), "plain text found on disk");
+        }
+
+        // Reopened with the key, everything reads back.
+        let reg = StateRegistry::open_encrypted(path, "s3cr3t-key")
+            .await
+            .unwrap();
+        let rec = reg.get_module("vault").await.unwrap().unwrap();
+        assert_eq!(rec.name, meta.name);
+        assert_eq!(rec.version, meta.version);
+        assert_eq!(rec.description, meta.description);
+        assert_eq!(rec.state, ModuleState::Running);
+        assert_eq!(reg.list_modules().await.unwrap().len(), 1);
+        let log = DecisionLog::open(&reg).await.unwrap();
+        let got = &log.by_actor("healer").await.unwrap()[0];
+        assert_eq!(got.action, "ACTION-SECRET");
+        assert_eq!(got.rationale, "RATIONALE-SECRET");
+        assert_eq!(got.inputs["k"], "INPUTS-SECRET");
+        assert_eq!(got.output["k"], "OUTPUT-SECRET");
+        reg.pool().close().await;
+
+        // A wrong key cannot read them.
+        let wrong = StateRegistry::open_encrypted(path, "other-key")
+            .await
+            .unwrap();
+        assert!(wrong.get_module("vault").await.is_err());
+        let log = DecisionLog::open(&wrong).await.unwrap();
+        assert!(log.recent(10).await.is_err());
+    }
+
+    /// A sealed column moved to another row does not decrypt.
+    #[tokio::test]
+    async fn sealed_module_column_is_bound_to_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.db");
+        let reg = StateRegistry::open_encrypted(path.to_str().unwrap(), "k")
+            .await
+            .unwrap();
+        for id in ["a", "b"] {
+            let meta = ModuleMetadata {
+                id: id.into(),
+                name: format!("name-{id}"),
+                version: "1".into(),
+                kind: ModuleKind::Native,
+                description: None,
+            };
+            reg.upsert_module(&meta, ModuleState::Loaded).await.unwrap();
+        }
+        sqlx::query(
+            "UPDATE modules SET name = (SELECT name FROM modules WHERE id = 'a') WHERE id = 'b'",
+        )
+        .execute(reg.pool())
+        .await
+        .unwrap();
+        assert!(reg.get_module("a").await.is_ok());
+        assert!(reg.get_module("b").await.is_err());
+    }
+
+    /// A plain (unauthenticated) value written into a sealed column of an
+    /// encrypted registry is refused, not taken as authentic.
+    #[tokio::test]
+    async fn forged_plain_column_is_refused() {
+        use crate::xai::{Decision, DecisionLog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.db");
+        let reg = StateRegistry::open_encrypted(path.to_str().unwrap(), "k")
+            .await
+            .unwrap();
+        let meta = ModuleMetadata {
+            id: "m".into(),
+            name: "m".into(),
+            version: "1".into(),
+            kind: ModuleKind::Native,
+            description: None,
+        };
+        reg.upsert_module(&meta, ModuleState::Loaded).await.unwrap();
+        let log = DecisionLog::open(&reg).await.unwrap();
+        log.log(&Decision::new("healer", "act", "real reason"))
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE modules SET state = '\"Running\"' WHERE id = 'm'")
+            .execute(reg.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE xai_decisions SET rationale = 'forged reason'")
+            .execute(reg.pool())
+            .await
+            .unwrap();
+
+        let err = reg.get_module("m").await.unwrap_err();
+        assert!(format!("{err}").contains("migrate_plain_rows"), "{err}");
+        let err = log.recent(10).await.unwrap_err();
+        assert!(format!("{err}").contains("not in the current"), "{err}");
+    }
+
+    /// Plain rows from before 0.4 are sealed by `migrate_plain_rows` and then
+    /// read back; a second run changes nothing.
+    #[tokio::test]
+    async fn plain_rows_are_sealed_by_migration() {
+        use crate::xai::{Decision, DecisionLog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.db");
+        let path = path.to_str().unwrap();
+        let decision =
+            Decision::new("healer", "heal", "old reason").with_inputs(serde_json::json!({"a": 1}));
+        {
+            // Written as plain text, as before 0.4.
+            let plain = StateRegistry::connect(path).await.unwrap();
+            let meta = ModuleMetadata {
+                id: "old".into(),
+                name: "Old".into(),
+                version: "0.3.0".into(),
+                kind: ModuleKind::Native,
+                description: Some("legacy".into()),
+            };
+            plain
+                .upsert_module(&meta, ModuleState::Running)
+                .await
+                .unwrap();
+            let no_desc = ModuleMetadata {
+                id: "nodesc".into(),
+                description: None,
+                ..meta
+            };
+            plain
+                .upsert_module(&no_desc, ModuleState::Loaded)
+                .await
+                .unwrap();
+            DecisionLog::open(&plain)
+                .await
+                .unwrap()
+                .log(&decision)
+                .await
+                .unwrap();
+            plain.pool().close().await;
+        }
+
+        let reg = StateRegistry::open_encrypted(path, "k").await.unwrap();
+        assert!(reg.get_module("old").await.is_err());
+        // Plain registries cannot migrate.
+        let mem = StateRegistry::in_memory().await.unwrap();
+        assert!(mem.migrate_plain_rows().await.is_err());
+
+        let report = reg.migrate_plain_rows().await.unwrap();
+        assert_eq!(
+            report,
+            PlainRowMigration {
+                modules: 2,
+                xai_decisions: 1
+            }
+        );
+
+        let rec = reg.get_module("old").await.unwrap().unwrap();
+        assert_eq!(rec.name, "Old");
+        assert_eq!(rec.description.as_deref(), Some("legacy"));
+        assert_eq!(rec.state, ModuleState::Running);
+        assert_eq!(
+            reg.get_module("nodesc").await.unwrap().unwrap().description,
+            None
+        );
+        let got = DecisionLog::open(&reg)
+            .await
+            .unwrap()
+            .recent(10)
+            .await
+            .unwrap();
+        assert_eq!(got[0].rationale, "old reason");
+        assert_eq!(got[0].inputs["a"], 1);
+        let raw: String = sqlx::query_scalar("SELECT rationale FROM xai_decisions")
+            .fetch_one(reg.pool())
+            .await
+            .unwrap();
+        assert!(raw.starts_with(V2_PREFIX));
+
+        let again = reg.migrate_plain_rows().await.unwrap();
+        assert_eq!(again, PlainRowMigration::default());
+    }
+
+    /// Without an `xai_decisions` table the migration still works.
+    #[tokio::test]
+    async fn plain_row_migration_without_xai_table() {
+        let tmp = NamedTempFile::new().unwrap();
+        let reg = StateRegistry::open_encrypted(tmp.path().to_str().unwrap(), "k")
+            .await
+            .unwrap();
+        assert_eq!(
+            reg.migrate_plain_rows().await.unwrap(),
+            PlainRowMigration::default()
+        );
     }
 
     #[tokio::test]

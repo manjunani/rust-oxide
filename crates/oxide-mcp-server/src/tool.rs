@@ -8,7 +8,7 @@
 //!
 //! * no shell is used; arguments are passed as an argument vector;
 //! * only argument keys declared in the tool's input schema become flags,
-//!   and each is sent as one `--key=value` element so a value can never be
+//!   and each is sent as one `--flag=value` element so a value can never be
 //!   read as another option;
 //! * the child starts from an empty environment plus a short allow-list
 //!   ([`CliTool::DEFAULT_ENV_ALLOWLIST`]) and whatever the embedder adds with
@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,6 +34,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::time::timeout;
 
 use crate::error::{McpError, Result};
+use crate::session::ToolContext;
 
 /// Lightweight JSON-Schema fragment describing a tool's input.
 ///
@@ -83,6 +84,21 @@ pub trait Tool: Send + Sync {
     fn descriptor(&self) -> ToolDescriptor;
     /// Execute the tool with `arguments` and return a JSON result.
     async fn invoke(&self, arguments: serde_json::Value) -> Result<serde_json::Value>;
+
+    /// Execute the tool with the request's [`ToolContext`] (progress
+    /// reporting and cancellation). The server always calls this method; the
+    /// default ignores the context and calls [`Tool::invoke`]. Override it to
+    /// send progress with [`ToolContext::progress`] or to stop early on
+    /// [`ToolContext::is_cancelled`]. On cancellation the server drops the
+    /// returned future whether or not the tool looks at the context.
+    async fn invoke_with(
+        &self,
+        arguments: serde_json::Value,
+        context: &ToolContext,
+    ) -> Result<serde_json::Value> {
+        let _ = context;
+        self.invoke(arguments).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -98,8 +114,16 @@ pub trait Tool: Send + Sync {
 ///
 /// * a key must be declared in the descriptor's `inputSchema.properties`
 ///   and contain only ASCII letters, digits, `_` and `-` (not starting with
-///   `-`); any other key fails the call before the program is started;
-/// * a string, number, array or object becomes one `--key=value` element.
+///   `-`); a leading `r#` (a raw Rust identifier such as `r#type`, which
+///   `oxide-gen` writes for keyword names) is allowed and dropped. Any other
+///   key fails the call before the program is started;
+/// * the flag name is the key in **kebab-case** by default (`pet_id` and
+///   `petId` become `--pet-id`), which is how clap derives long flags from
+///   field names in the CLIs `oxide-gen` emits. Use
+///   [`CliTool::with_flag_case`]`(`[`FlagCase::AsIs`]`)` for programs whose
+///   flags are spelled exactly like the schema keys. Two keys that give the
+///   same flag fail the call;
+/// * a string, number, array or object becomes one `--flag=value` element.
 ///   Because the value is glued to its flag, a value such as `--base-url`
 ///   stays a value. The program must accept the `--key=value` form (clap
 ///   and `getopt_long` do);
@@ -120,6 +144,18 @@ pub struct CliTool {
     inherit_env: Vec<String>,
     working_dir: Option<PathBuf>,
     max_output_bytes: usize,
+    flag_case: FlagCase,
+}
+
+/// How [`CliTool`] spells a flag from an argument key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlagCase {
+    /// `pet_id` / `petId` → `--pet-id`: what clap's derive does with a field
+    /// name (`#[arg(long)]`), so it matches the CLIs `oxide-gen` emits.
+    #[default]
+    Kebab,
+    /// The key as it is: `pet_id` → `--pet_id`.
+    AsIs,
 }
 
 impl CliTool {
@@ -139,7 +175,15 @@ impl CliTool {
             inherit_env: Vec::new(),
             working_dir: None,
             max_output_bytes: Self::DEFAULT_MAX_OUTPUT_BYTES,
+            flag_case: FlagCase::default(),
         }
+    }
+
+    /// Choose how flag names are spelled (default [`FlagCase::Kebab`]).
+    #[must_use]
+    pub fn with_flag_case(mut self, case: FlagCase) -> Self {
+        self.flag_case = case;
+        self
     }
 
     /// Environment variables copied from the server's environment into the
@@ -220,20 +264,26 @@ impl CliTool {
             _ => return Err(self.fail("arguments must be a JSON object")),
         };
         let mut out = Vec::with_capacity(map.len());
+        let mut flags: HashMap<String, &str> = HashMap::new();
         for (k, v) in map {
             if !self.descriptor.input_schema.properties.contains_key(k) {
                 return Err(self.fail(format!(
                     "argument `{k}` is not declared in the tool's input schema"
                 )));
             }
-            if !is_safe_flag_name(k) {
+            let Some(flag) = flag_name(k, self.flag_case) else {
                 return Err(self.fail(format!("argument name `{k}` cannot be used as a flag")));
+            };
+            if let Some(other) = flags.insert(flag.clone(), k) {
+                return Err(self.fail(format!(
+                    "arguments `{other}` and `{k}` both map to the flag `--{flag}`"
+                )));
             }
             match v {
                 serde_json::Value::Null | serde_json::Value::Bool(false) => {}
-                serde_json::Value::Bool(true) => out.push(format!("--{k}")),
-                serde_json::Value::String(s) => out.push(format!("--{k}={s}")),
-                other => out.push(format!("--{k}={other}")),
+                serde_json::Value::Bool(true) => out.push(format!("--{flag}")),
+                serde_json::Value::String(s) => out.push(format!("--{flag}={s}")),
+                other => out.push(format!("--{flag}={other}")),
             }
         }
         Ok(out)
@@ -254,6 +304,23 @@ impl CliTool {
         out.extend(self.env.iter().cloned());
         out
     }
+}
+
+/// The flag (without `--`) for argument `key`, or `None` if the key cannot
+/// be used. Kebab-case follows clap's derive: drop a raw-identifier `r#`,
+/// then `heck`'s kebab-case (clap_derive uses the same function).
+fn flag_name(key: &str, case: FlagCase) -> Option<String> {
+    let flag = match case {
+        FlagCase::AsIs => key.to_string(),
+        FlagCase::Kebab => {
+            let base = key.strip_prefix("r#").unwrap_or(key);
+            if !is_safe_flag_name(base) {
+                return None;
+            }
+            heck::ToKebabCase::to_kebab_case(base)
+        }
+    };
+    is_safe_flag_name(&flag).then_some(flag)
 }
 
 /// Flag names: ASCII letters, digits, `_` and `-`; must not start with `-`.
@@ -398,20 +465,24 @@ impl Tool for CliTool {
 ///
 /// # How a reply is matched to its call
 ///
-/// The command envelope carries a fresh `correlation_id`. A reply is a
-/// `Custom` event of kind `<method>.ok` / `<method>.err` that either
+/// Every call puts a fresh `correlation_id` on its command envelope. The
+/// reply is the first `Custom` event of kind `<method>.ok` / `<method>.err`
+/// that carries **the same `correlation_id`** and comes from the target
+/// module (`Event::Custom::module_id`). Anything else is ignored, so
+/// concurrent calls never receive each other's results and a reply that
+/// arrives after its call timed out is never taken for a later call. Calls
+/// run concurrently.
 ///
-/// * carries the same `correlation_id` (exact match), or
-/// * carries no `correlation_id` and comes from the module this tool
-///   targets (`Event::Custom::module_id`). The modules shipped today reply
-///   this way.
+/// This needs the module to echo the command's correlation id, as every
+/// bundled module does (`Envelope::reply_correlation_id`). A module that
+/// replies without one is never matched: the call times out.
 ///
-/// Because the second form cannot tell two calls apart, calls to the same
-/// module and method are run one at a time (a process-wide lock per
-/// module/method pair), so concurrent calls cannot receive each other's
-/// result. Known limit of the second form: a reply that arrives after its
-/// call timed out can still be taken for the next call's reply. Modules
-/// that echo the `correlation_id` do not have this limit.
+/// # Guarded buses
+///
+/// On a guarded bus (the kernel default) pass a bus that may invoke the
+/// method, e.g. `kernel.client_bus("mcp-server",
+/// [Capability::invoke(module, method)])`. The command's `source` is that
+/// bus's holder id (`"mcp-server"` on an unscoped bus).
 pub struct BusTool {
     descriptor: ToolDescriptor,
     bus: MessageBus,
@@ -452,16 +523,14 @@ impl Tool for BusTool {
     }
 
     async fn invoke(&self, arguments: serde_json::Value) -> Result<serde_json::Value> {
-        // One call at a time per module/method: see the type docs.
-        let lock = call_lock(&self.module_id, &self.method);
-        let _serial = lock.lock().await;
-
+        // Subscribe before publishing so the reply cannot be missed.
         let mut sub = self.bus.subscribe().await;
         let ok_kind = format!("{}.ok", self.method);
         let err_kind = format!("{}.err", self.method);
         let call_id = uuid::Uuid::new_v4();
+        let source = self.bus.holder().unwrap_or("mcp-server").to_string();
         let envelope = Envelope::new(
-            "mcp-server",
+            source,
             Message::Command(Command::Invoke {
                 module_id: self.module_id.clone(),
                 method: self.method.clone(),
@@ -473,44 +542,39 @@ impl Tool for BusTool {
 
         let deadline = timeout(self.timeout, async {
             loop {
-                match sub.receiver.recv().await {
-                    Some(env) => {
-                        let correlation = env.correlation_id;
-                        if let Message::Event(Event::Custom {
-                            module_id,
-                            kind,
-                            payload,
-                        }) = env.message
-                        {
-                            let ours = match correlation {
-                                Some(id) => id == call_id,
-                                None => module_id == self.module_id,
-                            };
-                            if !ours {
-                                continue;
-                            }
-                            if kind == ok_kind {
-                                return Ok::<serde_json::Value, McpError>(payload);
-                            }
-                            if kind == err_kind {
-                                let msg = payload
-                                    .get("error")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                return Err(McpError::ToolFailed {
-                                    tool: self.descriptor.name.clone(),
-                                    message: msg,
-                                });
-                            }
-                        }
-                    }
-                    None => {
-                        return Err(McpError::ToolFailed {
-                            tool: self.descriptor.name.clone(),
-                            message: "bus closed before response arrived".into(),
-                        })
-                    }
+                let Some(env) = sub.receiver.recv().await else {
+                    return Err(McpError::ToolFailed {
+                        tool: self.descriptor.name.clone(),
+                        message: "bus closed before response arrived".into(),
+                    });
+                };
+                if env.correlation_id != Some(call_id) {
+                    continue;
+                }
+                let Message::Event(Event::Custom {
+                    module_id,
+                    kind,
+                    payload,
+                }) = env.message
+                else {
+                    continue;
+                };
+                if module_id != self.module_id {
+                    continue;
+                }
+                if kind == ok_kind {
+                    return Ok::<serde_json::Value, McpError>(payload);
+                }
+                if kind == err_kind {
+                    let msg = payload
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    return Err(McpError::ToolFailed {
+                        tool: self.descriptor.name.clone(),
+                        message: msg,
+                    });
                 }
             }
         })
@@ -524,21 +588,6 @@ impl Tool for BusTool {
             }),
         }
     }
-}
-
-/// Process-wide lock for one module/method pair (see [`BusTool`]).
-fn call_lock(module_id: &str, method: &str) -> Arc<tokio::sync::Mutex<()>> {
-    type Locks = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
-    static LOCKS: OnceLock<Locks> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(
-        locks
-            .entry((module_id.to_string(), method.to_string()))
-            .or_default(),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -882,8 +931,9 @@ mod tests {
                 {
                     if module_id == "echo" && method == "say" {
                         let _ = bus_clone
-                            .emit_event(
+                            .emit_reply(
                                 "echo",
+                                Some(env.correlation_id.unwrap_or(env.id)),
                                 Event::Custom {
                                     module_id: "echo".into(),
                                     kind: "say.ok".into(),
@@ -959,6 +1009,99 @@ mod tests {
             args.insert(key.into(), serde_json::json!("v"));
             assert!(tool.flag_args(&serde_json::Value::Object(args)).is_err());
         }
+    }
+
+    // ---- S-28: flags in clap's kebab-case ---------------------------------
+
+    #[test]
+    fn cli_flags_are_kebab_case_like_clap() {
+        let tool = CliTool::new(
+            desc_with_props("t", &["pet_id", "ownerName", "r#type", "self_", "limit"]),
+            "true",
+            vec![],
+        );
+        let args = tool
+            .flag_args(&serde_json::json!({
+                "pet_id": 7,
+                "ownerName": "ann",
+                "r#type": "dog",
+                "self_": true,
+                "limit": 3
+            }))
+            .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--limit=3",
+                "--owner-name=ann",
+                "--pet-id=7",
+                "--type=dog",
+                "--self"
+            ]
+        );
+
+        // The old spelling is still available.
+        let as_is = CliTool::new(desc_with_props("t", &["pet_id"]), "true", vec![])
+            .with_flag_case(FlagCase::AsIs);
+        let args = as_is
+            .flag_args(&serde_json::json!({ "pet_id": 7 }))
+            .unwrap();
+        assert_eq!(args, vec!["--pet_id=7"]);
+        // A raw identifier is only understood in kebab mode.
+        let raw = CliTool::new(desc_with_props("t", &["r#type"]), "true", vec![])
+            .with_flag_case(FlagCase::AsIs);
+        assert!(raw
+            .flag_args(&serde_json::json!({ "r#type": "x" }))
+            .is_err());
+    }
+
+    #[test]
+    fn cli_flags_refuse_two_keys_with_the_same_flag() {
+        let tool = CliTool::new(desc_with_props("t", &["pet_id", "petId"]), "true", vec![]);
+        let err = tool
+            .flag_args(&serde_json::json!({ "pet_id": 1, "petId": 2 }))
+            .unwrap_err();
+        assert!(err.to_string().contains("--pet-id"), "{err}");
+    }
+
+    /// End to end with a real clap program: the flag the CLI understands is
+    /// the kebab-case one (clap rejects `--pet_id`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_tool_sends_flags_a_generated_cli_accepts() {
+        // Stand-in for a generated CLI: accepts only `--pet-id=<n>`.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("petcli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in --pet-id=*) echo \"{\\\"id\\\": ${1#--pet-id=}}\";; *) echo \"unexpected argument '$1'\" >&2; exit 2;; esac\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let tool = CliTool::new(
+            desc_with_props("pet", &["pet_id"]),
+            script.to_string_lossy(),
+            vec![],
+        );
+        let out = tool
+            .invoke(serde_json::json!({ "pet_id": 42 }))
+            .await
+            .unwrap();
+        assert_eq!(out["id"], 42);
+        let old = CliTool::new(
+            desc_with_props("pet", &["pet_id"]),
+            script.to_string_lossy(),
+            vec![],
+        )
+        .with_flag_case(FlagCase::AsIs);
+        let err = old
+            .invoke(serde_json::json!({ "pet_id": 42 }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
     }
 
     #[tokio::test]
@@ -1166,7 +1309,7 @@ mod tests {
     // ---- S-16: bus replies ------------------------------------------------
 
     /// Fake module `id`: answers `say` after the `delay_ms` in the payload,
-    /// without a correlation id (as the shipped modules do).
+    /// echoing the command's correlation id (as the bundled modules do).
     fn spawn_slow_echo(bus: &MessageBus, id: &'static str) -> tokio::task::JoinHandle<()> {
         let bus = bus.clone();
         tokio::spawn(async move {
@@ -1182,6 +1325,7 @@ mod tests {
                         continue;
                     }
                     let bus = bus.clone();
+                    let reply_to = env.correlation_id.unwrap_or(env.id);
                     tokio::spawn(async move {
                         let ms = payload["delay_ms"].as_u64().unwrap_or(0);
                         tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1190,7 +1334,7 @@ mod tests {
                             kind: "say.ok".into(),
                             payload,
                         };
-                        let _ = bus.emit_event(id, event).await;
+                        let _ = bus.emit_reply(id, Some(reply_to), event).await;
                     });
                 }
             }
@@ -1266,5 +1410,158 @@ mod tests {
         let out = tool.invoke(serde_json::json!({})).await.unwrap();
         assert_eq!(out["from"], "real");
         handler.abort();
+    }
+
+    // ---- S-23: correlation ids only ------------------------------------------
+
+    #[tokio::test]
+    async fn bus_tool_never_takes_a_late_reply_for_the_next_call() {
+        let bus = MessageBus::new();
+        let handler = spawn_slow_echo(&bus, "late");
+        tokio::task::yield_now().await;
+
+        // Call A times out; its reply arrives later, while call B waits.
+        let short = BusTool::new(sample_desc("late.say"), bus.clone(), "late", "say")
+            .with_timeout(Duration::from_millis(50));
+        let err = short
+            .invoke(serde_json::json!({"who": "a", "delay_ms": 150}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got {err}");
+
+        let long = BusTool::new(sample_desc("late.say"), bus.clone(), "late", "say")
+            .with_timeout(Duration::from_secs(5));
+        // B answers at ~300 ms; A's stale reply lands at ~150 ms.
+        let out = long
+            .invoke(serde_json::json!({"who": "b", "delay_ms": 300}))
+            .await
+            .unwrap();
+        assert_eq!(out["who"], "b");
+        handler.abort();
+    }
+
+    #[tokio::test]
+    async fn bus_tool_runs_calls_concurrently() {
+        let bus = MessageBus::new();
+        let handler = spawn_slow_echo(&bus, "par");
+        tokio::task::yield_now().await;
+        let tool = Arc::new(BusTool::new(
+            sample_desc("par.say"),
+            bus.clone(),
+            "par",
+            "say",
+        ));
+
+        // Five calls of 200 ms each: serialised they would take a second.
+        let started = std::time::Instant::now();
+        let calls: Vec<_> = (0..5)
+            .map(|i| {
+                let tool = Arc::clone(&tool);
+                tokio::spawn(async move {
+                    tool.invoke(serde_json::json!({"who": i, "delay_ms": 200}))
+                        .await
+                })
+            })
+            .collect();
+        for (i, call) in calls.into_iter().enumerate() {
+            assert_eq!(call.await.unwrap().unwrap()["who"], i);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "calls were serialised: {:?}",
+            started.elapsed()
+        );
+        handler.abort();
+    }
+
+    #[tokio::test]
+    async fn bus_tool_ignores_replies_without_correlation_id() {
+        let bus = MessageBus::new();
+        let responder = bus.clone();
+        let mut sub = bus.subscribe().await;
+        let handler = tokio::spawn(async move {
+            while let Some(env) = sub.receiver.recv().await {
+                if let Message::Command(Command::Invoke { .. }) = env.message {
+                    let _ = responder
+                        .emit_event(
+                            "old",
+                            Event::Custom {
+                                module_id: "old".into(),
+                                kind: "say.ok".into(),
+                                payload: serde_json::json!({}),
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+        let tool = BusTool::new(sample_desc("old.say"), bus.clone(), "old", "say")
+            .with_timeout(Duration::from_millis(100));
+        let err = tool.invoke(serde_json::json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got {err}");
+        handler.abort();
+    }
+
+    /// The default kernel is guarded: a `BusTool` built on a client bus with
+    /// an invoke capability reaches a module started by the module manager.
+    #[tokio::test]
+    async fn bus_tool_works_on_a_guarded_kernel() {
+        use oxide_k::bus::Capability;
+        use oxide_k::module::{Module, ModuleKind, ModuleMetadata};
+
+        struct Echo(Option<tokio::task::JoinHandle<()>>);
+        #[async_trait]
+        impl Module for Echo {
+            fn metadata(&self) -> ModuleMetadata {
+                ModuleMetadata {
+                    id: "echo".into(),
+                    name: "Echo".into(),
+                    version: "0.0.0".into(),
+                    kind: ModuleKind::Native,
+                    description: None,
+                }
+            }
+            async fn init(&mut self, bus: MessageBus) -> oxide_k::Result<()> {
+                let mut sub = bus.subscribe().await;
+                self.0 = Some(tokio::spawn(async move {
+                    while let Some(env) = sub.receiver.recv().await {
+                        let reply_to = env.reply_correlation_id();
+                        if let Message::Command(Command::Invoke { payload, .. }) = env.message {
+                            let event = Event::Custom {
+                                module_id: "echo".into(),
+                                kind: "say.ok".into(),
+                                payload,
+                            };
+                            let _ = bus.emit_reply("echo", Some(reply_to), event).await;
+                        }
+                    }
+                }));
+                Ok(())
+            }
+            async fn start(&mut self) -> oxide_k::Result<()> {
+                Ok(())
+            }
+            async fn stop(&mut self) -> oxide_k::Result<()> {
+                if let Some(t) = self.0.take() {
+                    t.abort();
+                }
+                Ok(())
+            }
+        }
+
+        let kernel = oxide_k::Kernel::in_memory().await.unwrap();
+        kernel.modules().register_native(Echo(None)).await.unwrap();
+        kernel.modules().init("echo").await.unwrap();
+
+        // The unscoped kernel bus cannot publish.
+        let denied = BusTool::new(sample_desc("echo.say"), kernel.bus().clone(), "echo", "say");
+        assert!(denied.invoke(serde_json::json!({})).await.is_err());
+
+        let bus = kernel
+            .client_bus("mcp-server", [Capability::invoke("echo", "say")])
+            .await;
+        let tool = BusTool::new(sample_desc("echo.say"), bus, "echo", "say");
+        let out = tool.invoke(serde_json::json!({"x": 1})).await.unwrap();
+        assert_eq!(out["x"], 1);
     }
 }

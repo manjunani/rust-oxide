@@ -8,8 +8,7 @@
 use std::fmt::Write;
 
 use crate::emit::safe::{self, doc_lines, md_code, rust_str};
-use crate::ir::{ApiKind, ApiSpec, Operation, Param, ParamLocation, StreamingMode};
-use crate::parsers::naming::pascal_ident;
+use crate::ir::{ApiKind, ApiSpec, BodyEncoding, Operation, Param, ParamLocation, StreamingMode};
 
 /// Render the full `main.rs` contents.
 pub fn render(spec: &ApiSpec) -> String {
@@ -66,6 +65,15 @@ pub fn render(spec: &ApiSpec) -> String {
     writeln!(out, "    Ok(())").unwrap();
     writeln!(out, "}}").unwrap();
 
+    let reads_files = spec.operations.iter().any(|op| {
+        matches!(&op.body_encoding, BodyEncoding::Multipart { binary_fields } if !binary_fields.is_empty())
+            && op.params.iter().any(|p| p.location == ParamLocation::Body && !is_simple(&p.rust_type))
+    });
+    if reads_files {
+        writeln!(out).unwrap();
+        out.push_str(READ_FILES_HELPER);
+    }
+
     let _ = spec.kind; // referenced indirectly through ApiSpec; keep import in scope
     if matches!(spec.kind, ApiKind::Grpc) {
         // No additional helpers needed; grpc methods bail at runtime.
@@ -121,26 +129,35 @@ fn render_arg(out: &mut String, p: &Param) {
         )
         .unwrap();
     }
-    writeln!(out, "        #[arg(long)]").unwrap();
+    if p.rust_type == "bool" {
+        // `--x`, `--x true` and `--x=false` all work, so the bare `--x` that
+        // MCP callers send for `true` is accepted. A required bool that is
+        // left out is `false` (MCP callers send nothing for `false`).
+        if p.required {
+            writeln!(
+                out,
+                "        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = \"true\", default_value_t = false)]"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "        #[arg(long, num_args = 0..=1, default_missing_value = \"true\")]"
+            )
+            .unwrap();
+        }
+    } else {
+        writeln!(out, "        #[arg(long)]").unwrap();
+    }
     writeln!(out, "        {}: {},", p.name, ty).unwrap();
 }
 
-/// One `Command` variant name per operation, in order. Two operation ids
-/// can give the same PascalCase name; later ones get a number.
+/// One `Command` variant name per operation, in order (see
+/// [`safe::cli_subcommands`]).
 fn command_variants(spec: &ApiSpec) -> Vec<String> {
-    let mut taken = std::collections::HashSet::new();
-    spec.operations
-        .iter()
-        .map(|op| {
-            let base = safe::plain_ident(&pascal_ident(&op.original_id));
-            let mut name = base.clone();
-            let mut n = 2usize;
-            while !taken.insert(name.clone()) {
-                name = format!("{base}{n}");
-                n += 1;
-            }
-            name
-        })
+    safe::cli_subcommands(spec)
+        .into_iter()
+        .map(|(variant, _)| variant)
         .collect()
 }
 
@@ -162,6 +179,40 @@ fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
     for p in &op.params {
         if is_simple(&p.rust_type) {
             continue;
+        }
+        if let (ParamLocation::Body, BodyEncoding::Multipart { binary_fields }) =
+            (p.location, &op.body_encoding)
+        {
+            if !binary_fields.is_empty() {
+                // `"@path"` in a file field reads that file, as with curl, but
+                // only when `OXIDE_ALLOW_FILE_ARGS=1` (see `READ_FILES_HELPER`).
+                let fields = binary_fields
+                    .iter()
+                    .map(|f| rust_str(f))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let parse = format!(
+                    "serde_json::from_value(oxide_read_files(serde_json::from_str(s)?, &[{fields}])?)?"
+                );
+                if p.required {
+                    writeln!(
+                        out,
+                        "            let {n}: {ty} = {{ let s: &str = &{n}; {parse} }};",
+                        n = p.name,
+                        ty = p.rust_type
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "            let {n}: Option<{ty}> = match {n}.as_deref() {{ Some(s) => Some({parse}), None => None }};",
+                        n = p.name,
+                        ty = p.rust_type
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
         }
         if p.required {
             writeln!(
@@ -240,6 +291,61 @@ fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
     }
     writeln!(out, "        }}").unwrap();
 }
+
+/// Added to `main.rs` when a multipart body has file fields.
+///
+/// Reading local files is off unless `OXIDE_ALLOW_FILE_ARGS=1` is set: this
+/// CLI is often run by an MCP server for a model, and a prompt-injected model
+/// must not be able to upload `~/.ssh/id_rsa`. `OXIDE_FILE_ARGS_DIR`, when
+/// set, limits reads to files inside that folder (symlinks resolved).
+const READ_FILES_HELPER: &str = r#"/// Replace `"@path"` in the file fields of a multipart body with the bytes of
+/// that file. Off unless `OXIDE_ALLOW_FILE_ARGS=1`; see `oxide_read_file_arg`.
+fn oxide_read_files(mut body: serde_json::Value, fields: &[&str]) -> anyhow::Result<serde_json::Value> {
+    if let serde_json::Value::Object(map) = &mut body {
+        for field in fields {
+            if let Some(serde_json::Value::String(s)) = map.get(*field) {
+                if let Some(path) = s.strip_prefix('@') {
+                    let bytes = oxide_read_file_arg(field, path)?;
+                    map.insert(field.to_string(), serde_json::to_value(bytes)?);
+                }
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// Read the file named by `"@path"` in a file field.
+///
+/// * Refused unless the environment has `OXIDE_ALLOW_FILE_ARGS=1`.
+/// * When `OXIDE_FILE_ARGS_DIR` is set (and not empty), the path, with every
+///   symlink resolved, must lie inside that folder.
+/// * Only regular files are read.
+fn oxide_read_file_arg(field: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+    if std::env::var("OXIDE_ALLOW_FILE_ARGS").as_deref() != Ok("1") {
+        anyhow::bail!(
+            "field `{field}`: refusing to read the local file \"@{path}\": reading files from \"@path\" values is off. \
+             Set OXIDE_ALLOW_FILE_ARGS=1 to allow it (and OXIDE_FILE_ARGS_DIR=<folder> to allow only files in that folder), \
+             or pass the file contents as a JSON array of bytes"
+        );
+    }
+    let real = std::fs::canonicalize(path).map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
+    if let Some(dir) = std::env::var_os("OXIDE_FILE_ARGS_DIR").filter(|d| !d.is_empty()) {
+        let root = std::fs::canonicalize(&dir).map_err(|e| {
+            anyhow::anyhow!("OXIDE_FILE_ARGS_DIR {}: {e}", std::path::Path::new(&dir).display())
+        })?;
+        if !real.starts_with(&root) {
+            anyhow::bail!(
+                "field `{field}`: refusing to read \"@{path}\": it is outside OXIDE_FILE_ARGS_DIR ({})",
+                root.display()
+            );
+        }
+    }
+    if !std::fs::metadata(&real).map_err(|e| anyhow::anyhow!("read {path}: {e}"))?.is_file() {
+        anyhow::bail!("field `{field}`: \"@{path}\" is not a regular file");
+    }
+    std::fs::read(&real).map_err(|e| anyhow::anyhow!("read {path}: {e}"))
+}
+"#;
 
 fn is_simple(ty: &str) -> bool {
     matches!(

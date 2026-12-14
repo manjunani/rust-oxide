@@ -71,6 +71,8 @@ impl Module for GraphModule {
         let bus_emit = bus.clone();
         let handle = tokio::spawn(async move {
             while let Some(env) = sub.receiver.recv().await {
+                // S-23: the reply carries the command's correlation id.
+                let reply_to = env.reply_correlation_id();
                 let Message::Command(Command::Invoke {
                     module_id,
                     method,
@@ -95,7 +97,7 @@ impl Module for GraphModule {
                         payload: serde_json::json!({ "error": err.to_string() }),
                     },
                 };
-                let _ = bus_emit.emit_event(id.clone(), event).await;
+                let _ = bus_emit.emit_reply(id.clone(), Some(reply_to), event).await;
             }
         });
         self.listener = Some(handle);
@@ -327,5 +329,54 @@ mod tests {
         }
         assert!(saw_query);
         Module::stop(&mut module).await.unwrap();
+    }
+
+    /// S-20 / S-23: on the default (guarded) kernel the module is handed a
+    /// bus it can reply on, a client can call it with only an invoke
+    /// capability, and the reply carries the command's correlation id.
+    #[tokio::test]
+    async fn replies_on_a_guarded_kernel_with_correlation_id() {
+        let kernel = oxide_k::Kernel::in_memory().await.unwrap();
+        assert!(kernel.bus().is_guarded());
+        let module = GraphModule::new();
+        kernel.modules().register_native(module).await.unwrap();
+        kernel.modules().init(DEFAULT_MODULE_ID).await.unwrap();
+        kernel.modules().start(DEFAULT_MODULE_ID).await.unwrap();
+
+        let client = kernel
+            .client_bus(
+                "test-client",
+                [oxide_k::bus::Capability::invoke(DEFAULT_MODULE_ID, "stats")],
+            )
+            .await;
+        let mut sub = client.subscribe().await;
+        let command_id = client
+            .send_command(
+                "test-client",
+                Command::Invoke {
+                    module_id: DEFAULT_MODULE_ID.into(),
+                    method: "stats".into(),
+                    payload: serde_json::Value::Null,
+                },
+            )
+            .await
+            .unwrap();
+        let reply = loop {
+            let env = tokio::time::timeout(std::time::Duration::from_secs(5), sub.receiver.recv())
+                .await
+                .expect("reply within 5 s")
+                .expect("bus open");
+            if matches!(&env.message, Message::Event(Event::Custom { kind, .. }) if kind.starts_with("stats."))
+            {
+                break env;
+            }
+        };
+        assert_eq!(reply.source, DEFAULT_MODULE_ID);
+        assert_eq!(reply.correlation_id, Some(command_id));
+        let Message::Event(Event::Custom { kind, .. }) = reply.message else {
+            unreachable!()
+        };
+        assert_eq!(kind, "stats.ok");
+        kernel.modules().stop(DEFAULT_MODULE_ID).await.unwrap();
     }
 }

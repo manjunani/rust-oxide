@@ -95,8 +95,14 @@ jobs:
       - run: cargo test -p oxide-mesh --features libp2p,tls
       - run: cargo test -p oxide-graph --features persist
       - run: cargo test -p oxide-mcp-server --features sse,websocket
-      # Needs a real browser to run, so compile and lint only.
+      - run: cargo test -p oxide-mcp-server --features sse,websocket,streamable-http,tls
+      # The real-browser tests are #[ignore]d; these run the chromium-feature
+      # unit tests and lint the code behind the feature.
+      - run: cargo test -p oxide-browser-sh --features chromium
       - run: cargo clippy -p oxide-browser-sh --features chromium --all-targets -- -D warnings
+      - run: cargo clippy -p oxide-mcp-server --features sse,websocket,streamable-http,tls --all-targets -- -D warnings
+      - run: cargo clippy -p oxide-k --features wasmtime-runtime,encrypted --all-targets -- -D warnings
+      - run: cargo clippy -p oxide-mesh --features libp2p,tls --all-targets -- -D warnings
 
   wasm:
     name: oxide-compress (wasm32)
@@ -143,12 +149,11 @@ jobs:
   docs:
     name: cargo doc
     runs-on: ubuntu-latest
-    # Cross-crate intra-doc links (`oxide_k::...` from `oxide-mirror`, etc.)
-    # don't resolve when the local crate is built in isolation; allow the
-    # warning instead of failing CI. Other rustdoc warnings (broken syntax,
-    # missing private docs) still surface in logs.
+    # Every rustdoc warning fails the job (BACKLOG H-08). Links to items
+    # behind optional features are checked by the second run, which turns
+    # those features on.
     env:
-      RUSTDOCFLAGS: -A rustdoc::broken_intra_doc_links
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -156,3 +161,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo doc --workspace --no-deps
+      - name: cargo doc (optional features)
+        run: >-
+          cargo doc --workspace --no-deps --features
+          oxide-k/wasmtime-runtime,oxide-k/encrypted,oxide-mesh/tls,oxide-mesh/libp2p,oxide-graph/persist,oxide-mcp-server/sse,oxide-mcp-server/websocket,oxide-mcp-server/streamable-http,oxide-mcp-server/tls,oxide-browser-sh/chromium

@@ -1,0 +1,40 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Forms", "version": "1.0.0" },
+  "servers": [{ "url": "http://127.0.0.1:9" }],
+  "paths": {
+    "/v1/charges": {
+      "post": {
+        "operationId": "createCharge",
+        "requestBody": {
+          "required": true,
+          "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object" } } }
+        },
+        "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/files": {
+      "post": {
+        "operationId": "uploadFile",
+        "requestBody": {
+          "required": true,
+          "content": { "multipart/form-data": { "schema": { "$ref": "#/components/schemas/FileUpload" } } }
+        },
+        "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "FileUpload": {
+        "type": "object",
+        "required": ["file", "purpose"],
+        "properties": {
+          "file": { "type": "string", "format": "binary" },
+          "purpose": { "type": "string" },
+          "file_link_data": { "type": "object" }
+        }
+      }
+    }
+  }
+}

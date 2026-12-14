@@ -6,15 +6,18 @@
 //! for the kernel API.
 
 use async_trait::async_trait;
-use oxide_k::bus::{Command, Event, Message};
+use oxide_k::bus::{Capability, Command, Event, Message, MessageBus};
 use oxide_k::module::{Module, ModuleKind, ModuleMetadata};
 use oxide_k::{Kernel, Result};
 use tracing::{info, Level};
 
-/// Trivial in-process module used by the demo. It does not actually respond to
-/// commands itself — the demo task below watches the bus and answers on its
-/// behalf — but it does demonstrate the lifecycle hooks.
-struct EchoModule;
+/// Tiny in-process module used by the demo: it answers `Ping` with `Pong`
+/// through the bus the module manager hands it. On the default (guarded)
+/// kernel that bus is scoped to the module's id, so it may emit events as
+/// `echo` and nothing else.
+struct EchoModule {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
 
 #[async_trait]
 impl Module for EchoModule {
@@ -28,6 +31,26 @@ impl Module for EchoModule {
         }
     }
 
+    async fn init(&mut self, bus: MessageBus) -> Result<()> {
+        let mut sub = bus.subscribe().await;
+        self.task = Some(tokio::spawn(async move {
+            while let Some(envelope) = sub.receiver.recv().await {
+                if let Message::Command(Command::Ping) = envelope.message {
+                    let _ = bus
+                        .emit_reply(
+                            "echo",
+                            Some(envelope.reply_correlation_id()),
+                            Event::Pong {
+                                from: "echo".into(),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }));
+        Ok(())
+    }
+
     async fn start(&mut self) -> Result<()> {
         info!(module = "echo", "starting");
         Ok(())
@@ -35,6 +58,9 @@ impl Module for EchoModule {
 
     async fn stop(&mut self) -> Result<()> {
         info!(module = "echo", "stopping");
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
         Ok(())
     }
 }
@@ -53,7 +79,10 @@ async fn main() -> Result<()> {
     let mut sub = kernel.bus().subscribe().await;
 
     // Register the echo module.
-    kernel.modules().register_native(EchoModule).await?;
+    kernel
+        .modules()
+        .register_native(EchoModule { task: None })
+        .await?;
     kernel.modules().init("echo").await?;
 
     // Persist the module's metadata in the registry, then update its state as
@@ -85,29 +114,9 @@ async fn main() -> Result<()> {
         .set_module_state("echo", oxide_k::module::ModuleState::Running)
         .await?;
 
-    // Spawn a tiny task that "is" the echo module on the bus: it watches for
-    // Ping commands and emits a Pong event. Real modules would do this inside
-    // their own `start` hook.
-    let bus_clone = kernel.bus().clone();
-    let mut module_sub = bus_clone.subscribe().await;
-    let echo_task = tokio::spawn(async move {
-        while let Some(envelope) = module_sub.receiver.recv().await {
-            if let Message::Command(Command::Ping) = envelope.message {
-                let _ = bus_clone
-                    .emit_event(
-                        "echo",
-                        Event::Pong {
-                            from: "echo".into(),
-                        },
-                    )
-                    .await;
-                break;
-            }
-        }
-    });
-
-    // Send a ping from the kernel itself.
-    kernel.bus().send_command("kernel", Command::Ping).await?;
+    // The kernel bus is guarded: get a bus that may send pings.
+    let cli = kernel.client_bus("cli", [Capability::new("@ping")]).await;
+    cli.send_command("cli", Command::Ping).await?;
 
     // Drain a few events from the subscriber to show messages flowing.
     for _ in 0..3 {
@@ -125,7 +134,6 @@ async fn main() -> Result<()> {
         .registry()
         .set_module_state("echo", oxide_k::module::ModuleState::Stopped)
         .await?;
-    let _ = echo_task.await;
 
     info!(
         modules = ?kernel.registry().list_modules().await?,

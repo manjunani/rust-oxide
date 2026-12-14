@@ -97,6 +97,8 @@ println!("{:?}", session.stats());
 
 For a real browser, swap `MockBackend` for `oxide_browser_sh::chromium::ChromiumBackend::launch().await?`. Chrome / Chromium must be on `$PATH`.
 
+`navigate` refuses private, loopback and link-local hosts (`localhost`, `127.0.0.1`, `10.x`, `192.168.x`, `169.254.169.254`, `[::1]`, `fc00::/7`, and names that resolve to them), also when a public URL redirects there. To drive a local test server, opt in with `BrowserSession::with_private_hosts_allowed(true)`. Call `ChromiumBackend::close().await` when done so the browser exits before its temp profile folder is removed (dropping it also works, but blocks briefly).
+
 ### C. Mirror a remote API and query it locally
 
 ```rust

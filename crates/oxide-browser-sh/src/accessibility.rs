@@ -48,6 +48,55 @@ impl AxNode {
         AxIter { stack: vec![self] }
     }
 
+    /// Render the tree as compact text, one node per line: role, quoted
+    /// accessible name and CSS hint, indented by depth. Built for prompts, so
+    /// it is far smaller than the page HTML.
+    ///
+    /// Node values are left out on purpose: an input's value can be a
+    /// password or other typed secret. Names and hints are cut to 120
+    /// characters each, and the whole text stops at `max_chars` characters
+    /// (a final `…` line marks the cut).
+    pub fn render_compact(&self, max_chars: usize) -> String {
+        const FIELD_CHARS: usize = 120;
+        fn clip(s: &str) -> String {
+            let flat: String = s
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if flat.chars().count() > FIELD_CHARS {
+                let mut cut: String = flat.chars().take(FIELD_CHARS).collect();
+                cut.push('…');
+                cut
+            } else {
+                flat
+            }
+        }
+        let mut out = String::new();
+        let mut used = 0usize;
+        let mut stack: Vec<(&AxNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            let mut line = format!("{}- {}", "  ".repeat(depth.min(20)), clip(&node.role));
+            if let Some(name) = &node.name {
+                line.push_str(&format!(" {:?}", clip(name)));
+            }
+            if let Some(css) = &node.css_hint {
+                line.push_str(&format!(" [css: {}]", clip(css)));
+            }
+            line.push('\n');
+            let len = line.chars().count();
+            if used + len > max_chars {
+                out.push_str("…\n");
+                break;
+            }
+            used += len;
+            out.push_str(&line);
+            for child in node.children.iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+        out
+    }
+
     /// Synthesize an accessibility tree from a raw HTML document.
     pub fn from_html(html: &str) -> Self {
         let doc = Html::parse_document(html);
@@ -344,6 +393,24 @@ mod tests {
             by_text.find_in(&tree).and_then(|n| n.css_hint.as_deref()),
             Some("#y")
         );
+    }
+
+    #[test]
+    fn compact_rendering_lists_roles_names_and_hints_but_no_values() {
+        let tree = AxNode::from_html(
+            r#"<h1>Welcome</h1><input id="pw" type="password" aria-label="Password" value="hunter2">
+               <button id="go">Go</button>"#,
+        );
+        let text = tree.render_compact(10_000);
+        assert!(text.starts_with("- WebArea [css: html]\n"), "{text}");
+        assert!(text.contains("  - heading \"Welcome\""));
+        assert!(text.contains("  - button \"Go\" [css: #go]"));
+        assert!(text.contains("textbox \"Password\" [css: #pw]"));
+        assert!(!text.contains("hunter2"), "values never appear");
+        // The budget is respected and the cut is marked.
+        let short = tree.render_compact(30);
+        assert!(short.chars().count() <= 32, "{short}");
+        assert!(short.ends_with("…\n"));
     }
 
     #[test]

@@ -654,6 +654,8 @@ fn build_spec(fds: &FileDescriptorSet, main_name: &str) -> Result<ApiSpec> {
                 }],
                 return_type: namer.type_ref(method.output_type()),
                 streaming,
+                body_encoding: Default::default(),
+                graphql_document: None,
             });
         }
     }

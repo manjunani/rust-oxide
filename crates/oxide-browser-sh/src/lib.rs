@@ -33,6 +33,10 @@
 
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
+// Items behind the `chromium` feature are linked from the docs; without the
+// feature those links have no target. CI builds docs with all features,
+// where the links are checked.
+#![cfg_attr(not(feature = "chromium"), allow(rustdoc::broken_intra_doc_links))]
 
 pub mod accessibility;
 pub mod action;
@@ -44,6 +48,7 @@ pub mod extract;
 pub mod healing;
 pub mod kernel;
 pub mod mock;
+pub mod netguard;
 pub mod session;
 
 pub use accessibility::{AxNode, AxQuery};
@@ -51,7 +56,11 @@ pub use action::{ScrollDirection, Selector};
 pub use backend::BrowserBackend;
 pub use error::{BrowserError, Result};
 pub use extract::{extract_markdown, ExtractOptions};
-pub use healing::{DefaultHealing, HealingDecision, HealingStrategy, LlmStubHealing};
+pub use healing::{
+    targets_password_field, verify_healed_selector, DefaultHealing, HealingDecision,
+    HealingStrategy, LlmStubHealing,
+};
 pub use kernel::BrowserModule;
 pub use mock::MockBackend;
+pub use netguard::{HostResolver, SystemResolver};
 pub use session::{ActionRecord, BrowserSession, SessionStats};

@@ -6,8 +6,14 @@
 //! and responses, and JSON request and response bodies.
 //! Anything more exotic (`oneOf`/`anyOf`/`allOf`, polymorphism, nested
 //! anonymous object schemas) degrades to `serde_json::Value` so the
-//! generated crate still compiles. Request bodies that are not JSON (form,
-//! multipart, binary) are left out of the generated method.
+//! generated crate still compiles. Request bodies are sent as JSON, as
+//! `application/x-www-form-urlencoded` or as `multipart/form-data`, in that
+//! order of preference; other bodies (raw binary, XML) are left out of the
+//! generated method.
+//!
+//! Two component schemas whose names give the same Rust type name
+//! (`Pet` and `pet`) get distinct names (`Pet`, `Pet2`), and every `$ref`
+//! points at the right one.
 
 use openapiv3::{
     ArrayType, Components, IntegerFormat, MediaType, NumberFormat, ObjectType, OpenAPI,
@@ -17,8 +23,8 @@ use openapiv3::{
 
 use crate::error::Result;
 use crate::ir::{
-    ApiKind, ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, Protocol,
-    StreamingMode, TypeDef,
+    ApiKind, ApiSpec, BodyEncoding, EnumVariant, Field, HttpMethod, Operation, Param,
+    ParamLocation, Protocol, StreamingMode, TypeDef,
 };
 use crate::parsers::naming::{crate_name, pascal_ident, snake_ident};
 
@@ -38,6 +44,28 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
     };
     let description = api.info.description.clone();
     let base_url = api.servers.first().map(|s| strip_template(&s.url));
+
+    // One Rust name per component schema, unique even when two keys give
+    // the same PascalCase name.
+    let mut names = std::collections::HashMap::new();
+    // Names the generated code defines itself are taken from the start.
+    let mut taken: std::collections::HashSet<String> = crate::emit::safe::RESERVED_TYPE_NAMES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(components) = api.components.as_ref() {
+        for key in components.schemas.keys() {
+            let base = pascal_ident(key);
+            let mut name = base.clone();
+            let mut n = 2usize;
+            while !taken.insert(name.clone()) {
+                name = format!("{base}{n}");
+                n += 1;
+            }
+            names.insert(key.clone(), name);
+        }
+    }
+    let _names = SchemaNames::set(names);
 
     let mut types = Vec::new();
     if let Some(components) = api.components.as_ref() {
@@ -90,14 +118,14 @@ fn schema_to_typedef(name: &str, schema_ref: &ReferenceOr<Schema>) -> Option<Typ
         // A top-level alias `Foo: $ref Bar` is rare; emit as a Rust alias.
         ReferenceOr::Reference { reference } => {
             return Some(TypeDef::Alias {
-                name: pascal_ident(name),
+                name: schema_name(name),
                 target: reference_name(reference),
             });
         }
     };
 
     let description = schema_description(schema);
-    let rust_name = pascal_ident(name);
+    let rust_name = schema_name(name);
 
     match &schema.schema_kind {
         SchemaKind::Type(SchemaType::String(s)) => {
@@ -230,9 +258,41 @@ fn array_item_type(arr: &ArrayType) -> String {
     }
 }
 
+thread_local! {
+    /// Component schema key → unique Rust type name, for the document being
+    /// parsed on this thread.
+    static SCHEMA_NAMES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Holds [`SCHEMA_NAMES`] for one [`parse`] call and clears it on drop.
+struct SchemaNames;
+
+impl SchemaNames {
+    fn set(names: std::collections::HashMap<String, String>) -> Self {
+        SCHEMA_NAMES.with(|m| *m.borrow_mut() = names);
+        SchemaNames
+    }
+}
+
+impl Drop for SchemaNames {
+    fn drop(&mut self) {
+        SCHEMA_NAMES.with(|m| m.borrow_mut().clear());
+    }
+}
+
+/// Rust type name of the component schema `key`.
+fn schema_name(key: &str) -> String {
+    SCHEMA_NAMES
+        .with(|m| m.borrow().get(key).cloned())
+        .unwrap_or_else(|| pascal_ident(key))
+}
+
 fn reference_name(reference: &str) -> String {
-    let last = reference.rsplit('/').next().unwrap_or(reference);
-    pascal_ident(last)
+    match component_key(reference, "schemas") {
+        Some(key) => schema_name(key),
+        None => pascal_ident(reference.rsplit('/').next().unwrap_or(reference)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -351,11 +411,25 @@ fn build_operation(
             components?.request_bodies.get(key)
         })
     });
+    let mut body_encoding = BodyEncoding::Json;
     if let Some(body) = body {
-        // Only JSON bodies are supported; form and binary bodies are left
-        // out of the generated method.
-        if let Some(json) = json_media(&body.content) {
-            let rust_type = json
+        // JSON first, then form, then multipart; raw binary and other media
+        // types are left out of the generated method.
+        let chosen = json_media(&body.content)
+            .map(|m| (m, BodyEncoding::Json))
+            .or_else(|| {
+                media_with_prefix(&body.content, "application/x-www-form-urlencoded")
+                    .map(|m| (m, BodyEncoding::Form))
+            })
+            .or_else(|| {
+                media_with_prefix(&body.content, "multipart/form-data").map(|m| {
+                    let binary_fields = binary_properties(m.schema.as_ref(), components);
+                    (m, BodyEncoding::Multipart { binary_fields })
+                })
+            });
+        if let Some((media, encoding)) = chosen {
+            body_encoding = encoding;
+            let rust_type = media
                 .schema
                 .as_ref()
                 .map(|s| match s {
@@ -386,7 +460,53 @@ fn build_operation(
         params,
         return_type,
         streaming: StreamingMode::Unary,
+        body_encoding,
+        graphql_document: None,
     }
+}
+
+/// The media type whose name starts with `prefix` (case-insensitive, so
+/// `multipart/form-data; boundary=…` matches `multipart/form-data`).
+fn media_with_prefix<'a>(content: &'a openapiv3::Content, prefix: &str) -> Option<&'a MediaType> {
+    content
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().starts_with(prefix))
+        .map(|(_, media)| media)
+}
+
+/// Wire names of the top-level properties of a multipart body schema that
+/// hold binary data (`type: string, format: binary`).
+fn binary_properties(
+    schema: Option<&ReferenceOr<Schema>>,
+    components: Option<&Components>,
+) -> Vec<String> {
+    let Some(schema) =
+        schema.and_then(|s| resolve(s, "schemas", |key| components?.schemas.get(key)))
+    else {
+        return Vec::new();
+    };
+    let SchemaKind::Type(SchemaType::Object(obj)) = &schema.schema_kind else {
+        return Vec::new();
+    };
+    obj.properties
+        .iter()
+        .filter(|(_, prop)| {
+            let prop = match prop {
+                ReferenceOr::Item(item) => Some(item.as_ref()),
+                ReferenceOr::Reference { reference } => component_key(reference, "schemas")
+                    .and_then(|key| components?.schemas.get(key))
+                    .and_then(|r| resolve(r, "schemas", |key| components?.schemas.get(key))),
+            };
+            prop.is_some_and(|p| {
+                matches!(
+                    &p.schema_kind,
+                    SchemaKind::Type(SchemaType::String(s))
+                        if matches!(s.format, VariantOrUnknownOrEmpty::Item(openapiv3::StringFormat::Binary))
+                )
+            })
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn default_op_id(method: HttpMethod, path: &str) -> String {

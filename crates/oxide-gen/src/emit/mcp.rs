@@ -18,7 +18,8 @@ pub fn render(spec: &ApiSpec) -> Result<String> {
     let tools: Vec<Value> = spec
         .operations
         .iter()
-        .map(|op| tool_for(&bin, op))
+        .zip(safe::cli_subcommands(spec))
+        .map(|(op, (_, subcommand))| tool_for(&bin, op, &subcommand))
         .collect();
 
     let cfg = json!({
@@ -33,13 +34,11 @@ pub fn render(spec: &ApiSpec) -> Result<String> {
     Ok(serde_json::to_string_pretty(&cfg)?)
 }
 
-fn tool_for(bin: &str, op: &Operation) -> Value {
+fn tool_for(bin: &str, op: &Operation, cli_subcommand: &str) -> Value {
     let mut props = Map::new();
     let mut required = Vec::new();
     for p in &op.params {
-        let json_type = json_schema_type(&p.rust_type);
-        let mut prop = Map::new();
-        prop.insert("type".into(), Value::String(json_type.into()));
+        let mut prop = json_schema(&p.rust_type);
         if let Some(desc) = &p.description {
             prop.insert("description".into(), Value::String(desc.clone()));
         }
@@ -52,8 +51,6 @@ fn tool_for(bin: &str, op: &Operation) -> Value {
             required.push(Value::String(p.name.clone()));
         }
     }
-
-    let cli_subcommand = heck::ToKebabCase::to_kebab_case(op.original_id.as_str());
 
     json!({
         "name": op.id,
@@ -70,24 +67,38 @@ fn tool_for(bin: &str, op: &Operation) -> Value {
     })
 }
 
-fn json_schema_type(rust_ty: &str) -> &'static str {
-    if rust_ty.starts_with("Option<") || rust_ty.starts_with("Vec<") {
-        return match rust_ty
-            .trim_start_matches("Option<")
-            .trim_start_matches("Vec<")
-        {
-            t if t.starts_with("i") || t.starts_with("u") => "integer",
-            t if t.starts_with("f") => "number",
-            "bool>" | "bool" => "boolean",
-            _ => "string",
-        };
+/// JSON Schema for a parameter of Rust type `rust_ty`.
+///
+/// `Vec<T>` is an array of `T` (the CLI takes it as one JSON-encoded flag
+/// value, which is what MCP callers send for an array). Other non-primitive
+/// types are advertised as `string` (a JSON-encoded value) as before; their
+/// shape is not described here. Inside an array such a type has no `type`
+/// at all, since its items are JSON values, not JSON-encoded strings.
+fn json_schema(rust_ty: &str) -> Map<String, Value> {
+    schema_for(rust_ty, false)
+}
+
+fn schema_for(rust_ty: &str, in_array: bool) -> Map<String, Value> {
+    let mut out = Map::new();
+    let inner = rust_ty
+        .strip_prefix("Option<")
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or(rust_ty);
+    if let Some(item) = inner.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
+        out.insert("type".into(), Value::String("array".into()));
+        out.insert("items".into(), Value::Object(schema_for(item, true)));
+        return out;
     }
-    match rust_ty {
+    let ty = match inner {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => "integer",
         "f32" | "f64" => "number",
         "bool" => "boolean",
+        "String" => "string",
+        _ if in_array => return out,
         _ => "string",
-    }
+    };
+    out.insert("type".into(), Value::String(ty.into()));
+    out
 }
 
 fn location_str(loc: ParamLocation) -> &'static str {

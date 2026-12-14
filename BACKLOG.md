@@ -12,28 +12,18 @@ The focus now is depth, not new features: make what exists true, safe and proven
 | H-02 | Close the Dependabot PRs made obsolete by the 2026-12-12 dependency bump; review the remaining major bumps (axum, scraper, chromiumoxide, thiserror, rand, rcgen, tokio-tungstenite) | S |
 | H-05 | wasmtime is pinned to 48.0.x because 51 needs rustc 1.97; move up when the toolchain allows | S |
 | H-06 | crates.io trusted publishing instead of the long-lived `CRATES_IO_TOKEN` | S |
-| H-08 | Make `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` pass for every crate (fixed so far: `oxide-mcp-server`, `oxide-compress`, the `oxide-mesh` CRDT link) and add it to CI | S |
-| H-09 | Remove the `oxide-browser-sh` profile folders that stay in the temp folder when Chrome still holds them at drop (close the browser first, then remove) | S |
 
-Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome).
+Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome); H-09 (`ChromiumBackend::close` and drop wait for Chrome to exit before removing the profile folder; stale folders of dead processes are swept on launch); H-08 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes with default features and with the optional features on; CI runs both).
 
 ## 2. Security: what is left
 
 The 2026-12-12 hardening batch fixed the four high findings and most medium findings of the independent review in [`docs/reviews/2026-12-12-fit-review.md`](./docs/reviews/2026-12-12-fit-review.md); see `CHANGELOG.md`. Finding ids below are the review's ids. What is still open:
 
-| Id | Item | Crate | Effort |
-|----|------|-------|--------|
-| S-20 | Make the guarded bus the default: the bundled modules call plain `emit_event`, so on a guarded bus their replies are dropped. Give each module a token, then flip `Kernel::in_memory()` | all `*Module`s | M |
-| S-21 | Bus delivery is broadcast: every subscriber reads every message. Add per-module routing | `oxide-k` | M |
-| S-22 | Encrypt module metadata and the XAI log (today documented as plain text) | `oxide-k` | M |
-| S-23 | Bundled modules should echo `correlation_id` so `BusTool` can stop serialising calls and a late reply can never be taken for the next call | all `*Module`s | S |
-| S-24 | Bind the mesh peer id to the mTLS client certificate; add handshake and idle timeouts and a connection limit | `oxide-mesh` | S-M |
-| S-25 | LLM healing: send the accessibility tree instead of raw HTML, check that the healed selector resolves to an element of the same role, never heal password fields | `oxide-browser-sh`, `oxide-llm-orchestrator` | M |
-| S-26 | Browser `navigate`: block private and link-local hosts and check redirects | `oxide-browser-sh` | S-M |
-| S-27 | MCP network transports: `Host` header check (DNS rebinding) and TLS | `oxide-mcp-server` | S |
-| S-28 | `CliTool` flag names: generated CLIs use kebab-case (`--pet-id`) but the tool sends the schema key as is (`--pet_id`); confirm against a generated binary and fix | `oxide-mcp-server`, `oxide-gen` | S |
-| S-29 | `oxide-gen`: two spec names that sanitise to the same identifier give a crate that does not compile; `SKILL.md` text from the spec is still read by agents (prompt injection through wording) | `oxide-gen` | S |
-| S-30 | WASM calls are synchronous; offer an async entry point so a long guest call cannot block a runtime thread | `oxide-k` | S |
+Nothing open.
+
+Done 2026-12-14: S-20 (the kernel's bus is guarded by default; every module gets a bus scoped to its id with a token for its own events, outside code uses `Kernel::client_bus`), S-21 (commands reach only their target module; events stay broadcast), S-22 (module metadata and the XAI log encrypted at rest on an encrypted registry, except ids, actors and timestamps), S-23 (bundled modules echo `correlation_id`; `BusTool` matches by it and runs calls concurrently), S-30 (`WasmExecutor::call_json_async` / `call_i32_to_i32_async` on the blocking pool), S-25 (LLM healing sends an accessibility-tree outline instead of raw HTML; the healed selector must resolve to one element of the original target's role; password and one-time-code fields are never healed), S-26 (`navigate` refuses private, loopback, link-local and unique-local hosts, names resolving to them and a final URL after redirects; opt out with `with_private_hosts_allowed`), S-29 (`oxide-gen`: component schemas, CLI flags and subcommands that clash after conversion get a number and keep their wire names, `$ref`s follow the right type, clap's `help` is never taken; `SKILL.md` has a generated frontmatter description, marks spec text as untrusted and strips HTML, control and invisible characters, escapes Markdown and caps its length), S-24 (under mutual TLS the mesh `Hello` peer id must be a DNS or IP name of the client certificate; handshake and idle timeouts and a connection cap via `ConnectionLimits`, also on the bus bridge; the bridge works on a guarded kernel through a scoped bus), S-27 (MCP network transports check the `Host` header against loopback names, the bind host and `allow_host`; feature `tls` serves them over rustls), S-28 (`CliTool` sends flags in clap's kebab-case, `--pet-id`, as `oxide-gen` CLIs expect; `FlagCase::AsIs` keeps the old spelling).
+
+Fixed after the 2026-12-14 review (bus, kernel, MCP server, mesh): plain module / XAI values on an encrypted registry are refused (one-off `StateRegistry::migrate_plain_rows()`); module ids may not contain `:` or start with `@`, so capability names are unambiguous; Streamable HTTP sessions expire when idle and the least recently used idle one is ended at the cap; a cancellation for a queued request skips it; the mesh peer id must match the certificate's spelling exactly.
 
 The review's keep / freeze / cut proposal per crate is not decided yet.
 
@@ -42,23 +32,17 @@ The review's keep / freeze / cut proposal per crate is not decided yet.
 | Id | Item | Crate | Effort |
 |----|------|-------|--------|
 | P-08 | Run the `Real specs` workflow once; if GitHub REST fails or passes its 30-minute limit, mark it `known-failing` in `scripts/real-specs.sh` and in `docs/real-specs.md` | `oxide-gen` | S |
-| P-09 | Non-JSON request bodies (form, multipart) are dropped from generated clients; this covers every Stripe operation | `oxide-gen` | M |
-| P-10 | GraphQL clients send no selection set and use Rust type names as GraphQL types; check against a live GraphQL server | `oxide-gen` | M |
 | P-05 | Run the MCP server against the official MCP inspector (requirement-by-requirement check is done, see `docs/mcp-conformance.md`) | `oxide-mcp-server` | S |
 | P-06 | Run `AnthropicClient` once against the real API (only a mock server so far) | `oxide-llm-orchestrator` | S |
 | P-07 | Measure `oxide-compress` with a real tokenizer instead of the character estimate | `oxide-compress` | S |
 
-Done 2026-12-14: P-01 (`scripts/real-specs.sh`, weekly `Real specs` workflow, `docs/real-specs.md`), P-02 (`protox` descriptor parsing), P-03 (MCP conformance pass, `docs/mcp-conformance.md`), P-04 (`docs/compress-benchmarks.md`).
+Done 2026-12-14: P-01 (`scripts/real-specs.sh`, weekly `Real specs` workflow, `docs/real-specs.md`), P-02 (`protox` descriptor parsing), P-03 (MCP conformance pass, `docs/mcp-conformance.md`), P-04 (`docs/compress-benchmarks.md`), P-09 (form-urlencoded bodies with `a[b]` / `a[0]` keys and `multipart/form-data` bodies with file parts, in the IR, client and CLI; tested against a mock server, Stripe not yet regenerated), P-10 (GraphQL documents with schema-typed variables and a default selection set two object levels deep, checked against the schema with `apollo-parser` and against a mock server; no live server run).
 
 ## 4. Gaps
 
-| Id | Item | Crate | Effort |
-|----|------|-------|--------|
-| G-02 | Send a tool result back to the model: `ChatMessage` has no tool-call id, so `AnthropicClient` cannot build a `tool_result` block | `oxide-llm-orchestrator` | S-M |
-| G-03 | MCP: Streamable HTTP transport, cancellation and progress (see the gap list in `docs/mcp-conformance.md`) | `oxide-mcp-server` | M |
-| G-04 | `oxide-compress::strip_metadata` removes angle-bracket placeholders such as `<service-name>` from plain text | `oxide-compress` | S |
+Nothing open.
 
-Done 2026-12-14: G-01 (`AnthropicClient`).
+Done 2026-12-14: G-03 (Streamable HTTP transport, feature `streamable-http`; `notifications/cancelled` and `notifications/progress` on stdio and Streamable HTTP), G-01 (`AnthropicClient`), G-02 (`ChatMessage::tool_calls` / `tool_call_id`; `tool_use` / `tool_result` blocks for Anthropic, `tool_calls` / `role: "tool"` for OpenAI), G-04 (`strip_metadata` keeps placeholders such as `<service-name>`, `<host>` and `Vec<String>`; HTML, SVG and MathML elements and custom elements with attributes or a matching tag are still removed; `KNOWN_LOSSES` is empty).
 
 ## Not planned
 

@@ -183,6 +183,38 @@ pub struct Operation {
     /// signatures.
     #[serde(default)]
     pub streaming: StreamingMode,
+    /// How the [`ParamLocation::Body`] parameter is sent. `Json` for every
+    /// operation without a body and for non-HTTP protocols.
+    #[serde(default)]
+    pub body_encoding: BodyEncoding,
+    /// GraphQL only: the full operation document the client sends
+    /// (`query user($id: ID!) { user(id: $id) { id name } }`), with variable
+    /// types taken from the schema and a default selection set. `None` for
+    /// other protocols; a GraphQL operation without it gets a minimal
+    /// document without a selection set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_document: Option<String>,
+}
+
+/// Wire encoding of a request body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "encoding", rename_all = "snake_case")]
+pub enum BodyEncoding {
+    /// `application/json` (or another JSON media type).
+    #[default]
+    Json,
+    /// `application/x-www-form-urlencoded`. Nested objects and arrays use
+    /// bracket keys (`metadata[order_id]=6735`, `items[0][price]=p_1`), the
+    /// form Stripe and the `qs` library use.
+    Form,
+    /// `multipart/form-data`. The listed top-level properties (by wire name)
+    /// are binary and sent as file parts; every other property is sent as
+    /// text parts, nested values with bracket keys as for [`BodyEncoding::Form`].
+    Multipart {
+        /// Wire names of the binary (file) properties.
+        #[serde(default)]
+        binary_fields: Vec<String>,
+    },
 }
 
 /// Streaming direction tag attached to an [`Operation`].

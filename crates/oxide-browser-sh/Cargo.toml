@@ -18,7 +18,7 @@ path = "src/lib.rs"
 # / hyper-rustls / web-time / etc. transitive tree only compile when callers
 # opt in via the `chromium` feature.
 default = []
-chromium = ["dep:chromiumoxide", "dep:futures"]
+chromium = ["dep:chromiumoxide", "dep:futures", "dep:libc"]
 # Real-browser tests require Chromium / Chrome on PATH. They auto-enable the
 # `chromium` feature too. Run with
 # `cargo test -p oxide-browser-sh --features live-browser -- --ignored`.
@@ -35,9 +35,17 @@ async-trait = { workspace = true }
 chromiumoxide = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 scraper = { workspace = true }
+# WHATWG URL parsing, so host checks see the host the browser will see
+# (already in the lock file through reqwest).
+url = "2.5"
 
 oxide-k = { path = "../oxide-k", version = "0.3.0" }
 oxide-compress = { path = "../oxide-compress", version = "0.3.0" }
+
+# Only to ask whether the process that made a leftover profile folder is
+# still alive (`kill(pid, 0)`), so stale folders can be swept on launch.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

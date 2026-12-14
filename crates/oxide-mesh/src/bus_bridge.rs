@@ -30,8 +30,40 @@
 //!   `Event::ModuleStarted`, `Event::ModuleStopped`, `Event::Pong`) are never
 //!   forwarded.
 //!
-//! The `source` field of a forwarded envelope is whatever the remote peer
-//! wrote; do not treat it as proof of origin.
+//! * **Limits.** [`BusBridge::serve_tls_with_limits`] applies
+//!   [`ConnectionLimits`]: a TLS handshake timeout, an idle timeout between
+//!   lines and a cap on connections served at once. [`BusBridge::serve_tls`]
+//!   uses the defaults (10 s, 5 min, 256).
+//!
+//! ## Guarded buses and `source`
+//!
+//! On the kernel's default **guarded** bus a plain publish only succeeds when
+//! the publisher holds a token for the envelope's `source` and message, so
+//! the remote's own `source` (which no local token covers) would be refused.
+//! Hand the bridge a bus scoped to a holder id with the rights it needs:
+//!
+//! ```text
+//! let policy = BridgePolicy::deny_all().allow_invoke_method("mirror", "counts");
+//! let bus = kernel.client_bus("bus-bridge", policy.capabilities()).await;
+//! BusBridge::serve_tls(addr, bus, acceptor, policy).await;
+//! ```
+//!
+//! When the bus is scoped ([`MessageBus::holder`] is set), every relayed
+//! envelope's `source` is **rewritten to that holder id** before it is
+//! published, so the capability check applies to the bridge and modules see
+//! `"bus-bridge"` as the sender. The envelope `id`, `correlation_id`,
+//! `timestamp` and message are kept, so replies still match. The remote's
+//! claimed `source` and the peer address are logged (`tracing`, debug level)
+//! for each relayed envelope; `Envelope` has no metadata field to keep them
+//! in. For `Event::Custom` envelopes, also grant
+//! [`Capability::event_for`](oxide_k::bus::Capability::event_for) for each
+//! `module_id` the remote may emit as. [`BusBridge::serve_tls`] refuses an
+//! unscoped clone of a guarded bus at start, since nothing could be
+//! published on it.
+//!
+//! On an **unguarded** bus without a scope (`MessageBus::new()`), the
+//! `source` stays whatever the remote peer wrote; do not treat it as proof
+//! of origin.
 //!
 //! ## Usage
 //!
@@ -54,7 +86,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "tls")]
 use oxide_k::bus::MessageBus;
-use oxide_k::bus::{Command, Envelope, Event, Message};
+use oxide_k::bus::{Capability, Command, Envelope, Event, Message};
 use tokio::io::AsyncWriteExt;
 #[cfg(feature = "tls")]
 use tokio::io::BufReader;
@@ -63,6 +95,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 use crate::error::{MeshError, Result};
+#[cfg(feature = "tls")]
+use crate::tcp::ConnectionLimits;
 
 /// What a remote peer may publish onto the local bus through
 /// [`BusBridge::serve_tls`].
@@ -132,6 +166,32 @@ impl BridgePolicy {
     /// Whether unauthenticated clients are accepted.
     pub fn allows_unauthenticated(&self) -> bool {
         self.allow_unauthenticated
+    }
+
+    /// The bus capabilities needed to publish the commands this policy
+    /// allows: [`Capability::invoke`] for every allowed module (`"m:*"`) and
+    /// method, and `"@ping"` when pings are allowed. Pass them to
+    /// `Kernel::client_bus` to build the bus for [`BusBridge::serve_tls`] on
+    /// a guarded kernel. Events are not covered (the policy names event
+    /// kinds, the bus checks the emitting module): add
+    /// [`Capability::event_for`] for each module id whose events the remote
+    /// may relay.
+    pub fn capabilities(&self) -> Vec<Capability> {
+        let mut caps: Vec<Capability> = self
+            .invoke_modules
+            .iter()
+            .map(|m| Capability::invoke(m, "*"))
+            .chain(
+                self.invoke_methods
+                    .iter()
+                    .map(|(m, method)| Capability::invoke(m, method)),
+            )
+            .collect();
+        if self.allow_ping {
+            caps.push(Capability::required_for(&Message::Command(Command::Ping)));
+        }
+        caps.sort_by(|a, b| a.0.cmp(&b.0));
+        caps
     }
 
     /// Whether this policy lets a remote peer publish `envelope`.
@@ -214,15 +274,8 @@ impl BusBridge {
     }
 
     /// Serve a TLS bus bridge: accept connections and relay the received
-    /// [`Envelope`]s that `policy` allows into `bus`.
-    ///
-    /// A connection is served only if the client presented a certificate
-    /// verified by `acceptor` (mutual TLS, see
-    /// [`crate::tcp::tls_server_config_mtls`]) or `policy` was built with
-    /// [`BridgePolicy::insecure_allow_unauthenticated`]; otherwise it is
-    /// closed without reading anything. Envelopes the policy does not permit
-    /// and malformed lines are logged and skipped. An over-long line drops
-    /// the connection.
+    /// [`Envelope`]s that `policy` allows into `bus`, with the default
+    /// [`ConnectionLimits`]. See [`BusBridge::serve_tls_with_limits`].
     ///
     /// This function runs indefinitely; cancel it with
     /// `tokio::task::JoinHandle::abort()`.
@@ -233,12 +286,51 @@ impl BusBridge {
         acceptor: tokio_rustls::TlsAcceptor,
         policy: BridgePolicy,
     ) -> Result<()> {
+        Self::serve_tls_with_limits(addr, bus, acceptor, policy, ConnectionLimits::default()).await
+    }
+
+    /// Serve a TLS bus bridge with explicit [`ConnectionLimits`].
+    ///
+    /// A connection is served only if the client presented a certificate
+    /// verified by `acceptor` (mutual TLS, see
+    /// [`crate::tcp::tls_server_config_mtls`]) or `policy` was built with
+    /// [`BridgePolicy::insecure_allow_unauthenticated`]; otherwise it is
+    /// closed without reading anything. Envelopes the policy does not permit
+    /// and malformed lines are logged and skipped. An over-long line, a TLS
+    /// handshake slower than `limits.handshake_timeout` or a silence longer
+    /// than `limits.idle_timeout` drops the connection; connections over
+    /// `limits.max_connections` are closed when accepted.
+    ///
+    /// On a guarded bus, `bus` must be scoped (see the [module
+    /// docs](self#guarded-buses-and-source)); an unscoped clone of a guarded
+    /// bus is refused with an error before binding.
+    #[cfg(feature = "tls")]
+    pub async fn serve_tls_with_limits(
+        addr: SocketAddr,
+        bus: MessageBus,
+        acceptor: tokio_rustls::TlsAcceptor,
+        policy: BridgePolicy,
+        limits: ConnectionLimits,
+    ) -> Result<()> {
+        check_bus(&bus)?;
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| MeshError::Other(anyhow::anyhow!(e)))?;
         tracing::info!(%addr, "bus bridge listening (tls)");
-        serve_on(listener, bus, acceptor, Arc::new(policy)).await
+        serve_on(listener, bus, acceptor, Arc::new(policy), limits).await
     }
+}
+
+/// A guarded bus without a holder cannot publish anything for the bridge.
+#[cfg(feature = "tls")]
+fn check_bus(bus: &MessageBus) -> Result<()> {
+    if bus.is_guarded() && bus.holder().is_none() {
+        return Err(MeshError::Other(anyhow::anyhow!(
+            "bus bridge needs a scoped bus on a guarded kernel; \
+             pass kernel.client_bus(\"bus-bridge\", policy.capabilities())"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -247,63 +339,104 @@ async fn serve_on(
     bus: MessageBus,
     acceptor: tokio_rustls::TlsAcceptor,
     policy: Arc<BridgePolicy>,
+    limits: ConnectionLimits,
 ) -> Result<()> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     loop {
         let (stream, peer) = listener
             .accept()
             .await
             .map_err(|e| MeshError::Other(anyhow::anyhow!(e)))?;
+        let Some(slot) = crate::tcp::try_admit(&slots, peer) else {
+            continue;
+        };
         let acceptor = acceptor.clone();
         let bus = bus.clone();
         let policy = policy.clone();
 
         tokio::spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls) => {
-                    // rustls only reports peer certificates after its client
-                    // verifier accepted them.
-                    let authenticated = tls
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .is_some_and(|certs| !certs.is_empty());
-                    if let Err(e) = relay_inbound(tls, bus, &policy, authenticated).await {
-                        tracing::warn!(?peer, ?e, "bus bridge connection ended");
-                    }
-                }
-                Err(e) => tracing::warn!(?peer, ?e, "bus bridge tls handshake failed"),
+            let _slot = slot;
+            let tls = match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream))
+                .await
+            {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => return tracing::warn!(?peer, ?e, "bus bridge tls handshake failed"),
+                Err(_) => return tracing::warn!(?peer, "bus bridge tls handshake timed out"),
+            };
+            // rustls only reports peer certificates after its client
+            // verifier accepted them.
+            let authenticated = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .is_some_and(|certs| !certs.is_empty());
+            let link = Link {
+                authenticated,
+                idle_timeout: limits.idle_timeout,
+                peer: Some(peer),
+            };
+            if let Err(e) = relay_inbound(tls, bus, &policy, link).await {
+                tracing::warn!(?peer, ?e, "bus bridge connection ended");
             }
         });
     }
 }
 
+/// Per-connection facts for [`relay_inbound`].
+#[cfg(feature = "tls")]
+struct Link {
+    authenticated: bool,
+    idle_timeout: std::time::Duration,
+    peer: Option<SocketAddr>,
+}
+
 /// Read JSON-line envelopes from `stream` and publish the ones `policy`
 /// permits onto `bus`. Refuses the connection outright when it is not
-/// `authenticated` and the policy does not allow that.
+/// authenticated and the policy does not allow that. On a scoped bus the
+/// `source` is rewritten to the bus holder.
 #[cfg(feature = "tls")]
 async fn relay_inbound<S>(
     stream: S,
     bus: MessageBus,
     policy: &BridgePolicy,
-    authenticated: bool,
+    link: Link,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    if !authenticated && !policy.allows_unauthenticated() {
+    if !link.authenticated && !policy.allows_unauthenticated() {
         return Err(MeshError::Other(anyhow::anyhow!(
             "client presented no verified certificate; connection refused"
         )));
     }
+    let holder = bus.holder().map(str::to_owned);
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
-    while crate::tcp::read_line_capped(&mut reader, &mut line, crate::tcp::MAX_LINE_BYTES).await? {
+    loop {
+        let read = crate::tcp::read_line_capped(&mut reader, &mut line, crate::tcp::MAX_LINE_BYTES);
+        match tokio::time::timeout(link.idle_timeout, read).await {
+            Ok(more) => {
+                if !more? {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Err(MeshError::Timeout("idle")),
+        }
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
         match serde_json::from_slice::<Envelope>(trimmed) {
-            Ok(env) if policy.permits(&env) => {
+            Ok(mut env) if policy.permits(&env) => {
+                if let Some(holder) = &holder {
+                    tracing::debug!(
+                        peer = ?link.peer,
+                        claimed_source = %env.source,
+                        envelope = %env.id,
+                        "bus bridge: relaying as `{holder}`"
+                    );
+                    env.source.clone_from(holder);
+                }
                 if let Err(e) = bus.publish(env).await {
                     tracing::warn!(?e, "bus bridge: failed to publish relay envelope");
                 }
@@ -314,7 +447,6 @@ where
             Err(e) => tracing::warn!(?e, "bus bridge: discarding malformed envelope line"),
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -400,6 +532,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn policy_capabilities_cover_allowed_commands() {
+        let p = BridgePolicy::deny_all()
+            .allow_ping()
+            .allow_event_kind("metrics")
+            .allow_invoke_module("mesh")
+            .allow_invoke_method("mirror", "counts");
+        let caps = p.capabilities();
+        let names: Vec<&str> = caps.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names, vec!["@ping", "mesh:*", "mirror:counts"]);
+        assert!(caps
+            .iter()
+            .any(|c| c.permits(&invoke("mesh", "anything").message)));
+        assert!(!caps
+            .iter()
+            .any(|c| c.permits(&invoke("mirror", "query").message)));
+        assert!(BridgePolicy::deny_all().capabilities().is_empty());
+    }
+
     #[cfg(feature = "tls")]
     mod tls {
         use super::super::*;
@@ -422,7 +573,13 @@ mod tests {
                 .await
                 .unwrap();
             let addr = listener.local_addr().unwrap();
-            tokio::spawn(serve_on(listener, bus, acceptor, Arc::new(policy)));
+            tokio::spawn(serve_on(
+                listener,
+                bus,
+                acceptor,
+                Arc::new(policy),
+                ConnectionLimits::default(),
+            ));
             (addr, sub)
         }
 
@@ -537,6 +694,129 @@ mod tests {
             assert!(next(&mut sub).await.is_none());
         }
 
+        /// S-20: on a guarded kernel the bridge publishes through a scoped
+        /// bus; the source becomes the bridge's holder id, the correlation
+        /// id is kept, and the target module answers it.
+        #[tokio::test]
+        async fn bridge_relays_onto_a_guarded_kernel() {
+            let kernel = oxide_k::Kernel::in_memory().await.unwrap();
+            assert!(kernel.bus().is_guarded());
+            kernel
+                .modules()
+                .register_native(crate::MeshModule::new())
+                .await
+                .unwrap();
+            kernel.modules().init("mesh").await.unwrap();
+            kernel.modules().start("mesh").await.unwrap();
+
+            let policy = BridgePolicy::deny_all().allow_invoke_method("mesh", "peer_count");
+            // An unscoped clone of the guarded bus is refused up front.
+            assert!(check_bus(kernel.bus()).is_err());
+            let bus = kernel.client_bus("bus-bridge", policy.capabilities()).await;
+            assert!(check_bus(&bus).is_ok());
+            let mut monitor = kernel.subscribe_all().await;
+
+            let pki = Pki::new();
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(pki.server_mtls()));
+            let server = tokio::spawn(serve_on(
+                listener,
+                bus,
+                acceptor,
+                Arc::new(policy),
+                ConnectionLimits::default(),
+            ));
+            let cfg = tls_client_config_mtls(
+                pki.server_cert.as_bytes(),
+                pki.client_cert.as_bytes(),
+                pki.client_key.as_bytes(),
+            )
+            .unwrap();
+            let bridge = connect(addr, cfg).await;
+
+            let call_id = uuid::Uuid::new_v4();
+            let command = Envelope::new(
+                "remote-kernel",
+                Message::Command(Command::Invoke {
+                    module_id: "mesh".into(),
+                    method: "peer_count".into(),
+                    payload: serde_json::Value::Null,
+                }),
+            )
+            .with_correlation_id(call_id);
+            bridge.forward(&command).await.unwrap();
+
+            let (mut saw_command, mut saw_reply) = (false, false);
+            while !(saw_command && saw_reply) {
+                let env = tokio::time::timeout(Duration::from_secs(5), monitor.receiver.recv())
+                    .await
+                    .expect("bridge traffic within 5 s")
+                    .expect("bus open");
+                match &env.message {
+                    Message::Command(Command::Invoke { method, .. }) if method == "peer_count" => {
+                        assert_eq!(env.source, "bus-bridge");
+                        assert_eq!(env.id, command.id);
+                        assert_eq!(env.correlation_id, Some(call_id));
+                        saw_command = true;
+                    }
+                    Message::Event(Event::Custom { kind, .. }) if kind == "peer_count.ok" => {
+                        assert_eq!(env.correlation_id, Some(call_id));
+                        saw_reply = true;
+                    }
+                    _ => {}
+                }
+            }
+            server.abort();
+            kernel.modules().stop("mesh").await.unwrap();
+        }
+
+        /// A TLS handshake that never starts is dropped after the timeout.
+        #[tokio::test]
+        async fn bridge_drops_a_stalled_handshake() {
+            use tokio::io::AsyncReadExt;
+            let pki = Pki::new();
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let limits = ConnectionLimits {
+                handshake_timeout: Duration::from_millis(100),
+                ..ConnectionLimits::default()
+            };
+            let server = tokio::spawn(serve_on(
+                listener,
+                MessageBus::new(),
+                TlsAcceptor::from(Arc::new(pki.server_mtls())),
+                Arc::new(BridgePolicy::deny_all()),
+                limits,
+            ));
+            let mut raw = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 8];
+            let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut buf))
+                .await
+                .expect("server closes the stalled connection")
+                .unwrap_or(0);
+            assert_eq!(n, 0);
+            server.abort();
+        }
+
+        /// An authenticated link that stays silent is dropped.
+        #[tokio::test]
+        async fn bridge_idle_timeout_ends_the_relay() {
+            let (_client, server) = tokio::io::duplex(1024);
+            let link = Link {
+                authenticated: true,
+                idle_timeout: Duration::from_millis(50),
+                peer: None,
+            };
+            let res =
+                relay_inbound(server, MessageBus::new(), &BridgePolicy::deny_all(), link).await;
+            assert!(matches!(res, Err(MeshError::Timeout("idle"))), "{res:?}");
+        }
+
         /// A line over the frame limit ends the relay with an error.
         #[tokio::test]
         async fn bridge_drops_connection_on_oversized_line() {
@@ -551,7 +831,12 @@ mod tests {
                     }
                 }
             });
-            let res = relay_inbound(server, bus, &policy, true).await;
+            let link = Link {
+                authenticated: true,
+                idle_timeout: Duration::from_secs(60),
+                peer: None,
+            };
+            let res = relay_inbound(server, bus, &policy, link).await;
             assert!(matches!(res, Err(MeshError::FrameTooLarge { .. })));
             writer.await.unwrap();
         }

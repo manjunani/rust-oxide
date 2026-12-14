@@ -7,19 +7,19 @@
 //!
 //! Layout:
 //!
-//! * [`client`] — [`LlmClient`](client::LlmClient) async trait,
-//!   [`OpenAiClient`](client::OpenAiClient) HTTP implementation, and
-//!   [`MockLlmClient`](client::MockLlmClient) for offline tests.
+//! * [`client`] — [`LlmClient`] async trait,
+//!   [`OpenAiClient`] HTTP implementation, and
+//!   [`MockLlmClient`] for offline tests.
 //! * [`anthropic`] — [`AnthropicClient`], the
 //!   same trait over Anthropic's `POST /v1/messages`.
 //! * [`prompts`] — reusable system / user prompt templates for the recurring
 //!   tasks: healing browser failures, analysing errors, summarising long
 //!   contexts.
-//! * [`healing`] — [`LlmHealing`](healing::LlmHealing) implements
+//! * [`healing`] — [`LlmHealing`] implements
 //!   [`oxide_browser_sh::HealingStrategy`] and routes the failure context
 //!   produced by `oxide-browser-sh` through an [`LlmClient`].
 //! * [`summarize`] — convenience wrapper around the summarisation prompt.
-//! * [`kernel`] — [`LlmModule`](kernel::LlmModule) exposes the orchestrator
+//! * [`kernel`] — [`LlmModule`] exposes the orchestrator
 //!   on the kernel message bus.
 
 #![deny(rust_2018_idioms)]

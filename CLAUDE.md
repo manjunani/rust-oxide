@@ -49,7 +49,7 @@ oxide-llm-orchestrator ← LLM front-door: provider-agnostic chat client, healin
 ### oxide-k — micro-kernel
 
 `Kernel` (`kernel.rs`) is a cheap-to-clone handle owning three subsystems:
-- `MessageBus` (`bus.rs`) — `tokio::sync::mpsc` fan-out; envelopes are `Command::Invoke { module_id, method, payload: serde_json::Value }` and `Event::Custom { kind, payload }`
+- `MessageBus` (`bus.rs`) — `tokio::sync::mpsc` channels; guarded by default in `Kernel` (capability tokens, each module gets a bus scoped to its id), commands routed to their target module, events broadcast, replies echo `correlation_id`; envelopes are `Command::Invoke { module_id, method, payload: serde_json::Value }` and `Event::Custom { kind, payload }`
 - `ModuleManager` (`module.rs`) — lifecycle for types implementing the `Module` async trait
 - `StateRegistry` (`registry.rs`) — `sqlx` + SQLite (in-memory default, on-disk via `Kernel::with_registry`)
 
@@ -67,7 +67,7 @@ Test fixtures live in `crates/oxide-gen/tests/fixtures/` (`petstore.yaml`, `sche
 
 Selector hierarchy (semantic first): `Selector::Role{role,name}` → `Text` → `Css` → `XPath`.
 
-`BrowserSession` (`session.rs`) wraps every action in `heal_loop`, which calls the `HealingStrategy` trait on failure. `DefaultHealing` (`healing.rs`) does rule-based AX→CSS rewrites; `LlmStubHealing` is the placeholder until `oxide-llm-orchestrator` is wired in. Tests that need Chromium are `#[ignore]` and behind the `live-browser` feature.
+`BrowserSession` (`session.rs`) wraps every action in `heal_loop`, which calls the `HealingStrategy` trait on failure. `DefaultHealing` (`healing.rs`) does rule-based AX→CSS rewrites; `LlmStubHealing` is a no-op stub; the real model-backed strategy is `LlmHealing` in `oxide-llm-orchestrator` (sends an accessibility-tree outline, verifies the healed selector's role, never heals password fields). Tests that need Chromium are `#[ignore]` and behind the `live-browser` feature.
 
 `BrowserModule` (`kernel.rs`) routes bus methods: `navigate`, `click`, `input`, `scroll`, `extract`, `stats`.
 

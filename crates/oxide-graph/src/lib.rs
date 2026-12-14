@@ -14,7 +14,7 @@
 //! * [`query`] — `NodeQuery`, `EdgeQuery`, traversal primitives.
 //! * [`ingest`] — build helpers that translate mirrored records into nodes
 //!   and follow JSON references to seed edges.
-//! * [`kernel`] — [`GraphModule`](kernel::GraphModule) wires the graph onto
+//! * [`kernel`] — [`GraphModule`] wires the graph onto
 //!   the `oxide-k` message bus.
 
 #![deny(rust_2018_idioms)]

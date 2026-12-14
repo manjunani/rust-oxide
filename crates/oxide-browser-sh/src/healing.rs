@@ -185,6 +185,153 @@ fn rewrite_css_hint(failed: &Selector, tree: &AxNode) -> Option<Selector> {
 }
 
 // ---------------------------------------------------------------------------
+// Checks shared by the session and LLM-driven strategies
+// ---------------------------------------------------------------------------
+
+/// Is `el` a password field: `<input type="password">`, or an `autocomplete`
+/// token for a password or a one-time code (`current-password`,
+/// `new-password`, `one-time-code`)?
+fn is_password_element(el: scraper::ElementRef<'_>) -> bool {
+    let v = el.value();
+    let typed_password = v.name().eq_ignore_ascii_case("input")
+        && v.attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"));
+    let autocomplete = v.attr("autocomplete").is_some_and(|a| {
+        a.split_whitespace().any(|token| {
+            ["current-password", "new-password", "one-time-code"]
+                .iter()
+                .any(|secret| token.eq_ignore_ascii_case(secret))
+        })
+    });
+    typed_password || autocomplete
+}
+
+/// Elements of `doc` that `selector` points at, as far as an HTML snapshot
+/// can tell, in document order and without duplicates.
+///
+/// Role and text selectors go through the synthesized accessibility tree and
+/// the CSS hints of every matching node, which is how the Chromium backend
+/// resolves them; a hint that matches several elements yields all of them.
+/// XPath cannot be evaluated here and gives `None`; so does a CSS selector
+/// that does not parse.
+fn resolve_elements<'a>(
+    selector: &Selector,
+    html: &str,
+    doc: &'a Html,
+) -> Option<Vec<scraper::ElementRef<'a>>> {
+    let css_matches = |css: &str| -> Option<Vec<scraper::ElementRef<'a>>> {
+        let sel = scraper::Selector::parse(css).ok()?;
+        Some(doc.select(&sel).collect())
+    };
+    match selector {
+        Selector::Css(css) => css_matches(css),
+        Selector::XPath(_) => None,
+        Selector::Role { .. } | Selector::Text(_) => {
+            let tree = AxNode::from_html(html);
+            let query = AxQuery::from_selector(selector)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for node in query.find_all_in(&tree) {
+                let Some(hint) = &node.css_hint else { continue };
+                for el in css_matches(hint).unwrap_or_default() {
+                    if seen.insert(el.id()) {
+                        out.push(el);
+                    }
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Does `selector` target a password field on the page in `html`?
+///
+/// True when any element the selector resolves to in the HTML snapshot is a
+/// password field (`<input type="password">`, or `autocomplete` set to
+/// `current-password`, `new-password` or `one-time-code`), and also when the
+/// selector text itself names a password (`password`, `passwd`), because a
+/// selector that failed often no longer matches the snapshot at all. The
+/// text rule is deliberately broad: it also matches a "Forgot password?"
+/// link, which is then not healed either. XPath selectors are only checked
+/// by the text rule.
+///
+/// [`BrowserSession`](crate::session::BrowserSession) never heals such a
+/// selector and never retries with one: typed text may be a secret, and a
+/// healed selector could send it to the wrong field.
+pub fn targets_password_field(selector: &Selector, html: &str) -> bool {
+    let text = match selector {
+        Selector::Role { role, name } => format!("{role} {}", name.as_deref().unwrap_or("")),
+        Selector::Text(t) | Selector::Css(t) | Selector::XPath(t) => t.clone(),
+    }
+    .to_ascii_lowercase();
+    if text.contains("password") || text.contains("passwd") {
+        return true;
+    }
+    let doc = Html::parse_document(html);
+    resolve_elements(selector, html, &doc)
+        .is_some_and(|els| els.into_iter().any(is_password_element))
+}
+
+/// Role the failed selector was aimed at: its own role for a role selector,
+/// otherwise the role of the one element it still matches in the snapshot.
+/// `None` when that cannot be told (no match, several matches, XPath).
+fn intended_role(failed: &Selector, html: &str, doc: &Html) -> Option<String> {
+    if let Selector::Role { role, .. } = failed {
+        return Some(role.clone());
+    }
+    match resolve_elements(failed, html, doc)?.as_slice() {
+        [one] => synthesize_for_element(*one).map(|n| n.role),
+        _ => None,
+    }
+}
+
+/// Check a healed selector against the HTML snapshot before it is used.
+///
+/// * The healed selector must resolve to exactly one element.
+/// * That element must have the same role as the original target: the
+///   failed selector's role for a role selector, otherwise the role of the
+///   one element the failed selector still matches in the snapshot. When the
+///   failed selector matches nothing (the usual case for a stale CSS
+///   selector) there is no role to compare and this check is skipped.
+/// * The element must not be a password field ([`targets_password_field`]).
+/// * XPath and unparsable CSS cannot be checked and are refused.
+///
+/// Returns why the selector was refused. This catches a model that names
+/// some other element; it cannot prove the element is the one the caller
+/// meant.
+pub fn verify_healed_selector(
+    failed: &Selector,
+    healed: &Selector,
+    html: &str,
+) -> std::result::Result<(), String> {
+    if targets_password_field(healed, html) {
+        return Err("healed selector targets a password field".into());
+    }
+    let doc = Html::parse_document(html);
+    let elements = resolve_elements(healed, html, &doc)
+        .ok_or_else(|| "healed selector cannot be checked against the page".to_string())?;
+    let [element] = elements.as_slice() else {
+        return Err(format!(
+            "healed selector resolves to {} elements, not exactly one",
+            elements.len()
+        ));
+    };
+    if let Some(want) = intended_role(failed, html, &doc) {
+        let got = synthesize_for_element(*element).map(|n| n.role);
+        if !got
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&want))
+        {
+            return Err(format!(
+                "healed selector points at role {:?}, the original target has role {want:?}",
+                got.unwrap_or_else(|| "none".into())
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // LlmStubHealing
 // ---------------------------------------------------------------------------
 
@@ -294,6 +441,87 @@ mod tests {
             .heal(&ctx_for(Selector::css(".no-such-thing-here")))
             .await;
         assert!(matches!(decision, HealingDecision::GiveUp));
+    }
+
+    const LOGIN: &str = r#"<form>
+          <input id="user" name="user" aria-label="Email">
+          <input id="pw" type="password" aria-label="Secret">
+          <input id="pw2" class="newpw" autocomplete="new-password">
+          <button id="go">Sign in</button>
+          <button class="dup">A</button><button class="dup">B</button>
+        </form>"#;
+
+    #[test]
+    fn password_fields_are_detected_by_dom_and_by_selector_text() {
+        for sel in [
+            Selector::css("#pw"),
+            Selector::css("input.newpw"),
+            Selector::role_named("textbox", "Secret"),
+            Selector::text("Secret"),
+            Selector::css("#gone-password-box"),
+            Selector::XPath("//input[@name='passwd']".into()),
+        ] {
+            assert!(targets_password_field(&sel, LOGIN), "{sel:?}");
+        }
+        for sel in [
+            Selector::css("#user"),
+            Selector::role_named("button", "Sign in"),
+            Selector::XPath("//button".into()),
+        ] {
+            assert!(!targets_password_field(&sel, LOGIN), "{sel:?}");
+        }
+    }
+
+    #[test]
+    fn healed_selector_must_be_unique_same_role_and_not_a_password() {
+        let button = Selector::role_named("button", "Sign in");
+        // Same role, unique: accepted, through css, role and text.
+        for healed in [
+            Selector::css("#go"),
+            Selector::role_named("button", "Sign in"),
+            Selector::text("Sign in"),
+        ] {
+            verify_healed_selector(&button, &healed, LOGIN).unwrap();
+        }
+        // Another role.
+        let err = verify_healed_selector(&button, &Selector::css("#user"), LOGIN).unwrap_err();
+        assert!(err.contains("role"), "{err}");
+        // Not exactly one element.
+        let css = Selector::css("#old");
+        assert!(verify_healed_selector(&css, &Selector::css("button.dup"), LOGIN).is_err());
+        assert!(verify_healed_selector(&css, &Selector::css("#nothing"), LOGIN).is_err());
+        assert!(verify_healed_selector(&css, &Selector::role("button"), LOGIN).is_err());
+        // A non-role failed selector only needs one element.
+        verify_healed_selector(&css, &Selector::css("#user"), LOGIN).unwrap();
+        // Password fields, XPath and bad CSS are refused.
+        assert!(verify_healed_selector(&css, &Selector::css("#pw2"), LOGIN).is_err());
+        assert!(verify_healed_selector(&css, &Selector::XPath("//button".into()), LOGIN).is_err());
+        assert!(verify_healed_selector(&css, &Selector::css("##"), LOGIN).is_err());
+    }
+
+    #[test]
+    fn healed_selector_keeps_the_role_of_a_stale_css_target_and_skips_otp_fields() {
+        // The failed CSS selector still matches the button in the snapshot,
+        // so the healed selector must be a button too.
+        let failed = Selector::css("form > button#go");
+        verify_healed_selector(&failed, &Selector::role_named("button", "Sign in"), LOGIN).unwrap();
+        let err = verify_healed_selector(&failed, &Selector::css("#user"), LOGIN).unwrap_err();
+        assert!(err.contains("role"), "{err}");
+        // Role-less hints that match several elements are refused, since the
+        // backend would act on the first of them.
+        let plain = "<button>Save</button><button>Delete</button>";
+        assert!(verify_healed_selector(
+            &Selector::css("#old"),
+            &Selector::role_named("button", "Delete"),
+            plain
+        )
+        .is_err());
+        // One-time codes count as secrets too.
+        let otp = r#"<input id="code" autocomplete="one-time-code" aria-label="Code">"#;
+        assert!(targets_password_field(&Selector::css("#code"), otp));
+        assert!(
+            verify_healed_selector(&Selector::css("#old"), &Selector::css("#code"), otp).is_err()
+        );
     }
 
     #[tokio::test]

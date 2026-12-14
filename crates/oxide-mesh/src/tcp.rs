@@ -43,16 +43,44 @@
 //!   The server requires a client certificate that chains to the given client
 //!   CA and fails the handshake otherwise.
 //!
-//! Mutual TLS proves that a client holds a certificate issued by the client
-//! CA. It does not tie the `Hello` peer id to the certificate: any admitted
-//! client may pick any unused peer id.
+//! # Peer identity under mutual TLS
+//!
+//! When the client presented a verified certificate, the `Hello` peer id is
+//! **bound to that certificate**: the id must be a name the certificate is
+//! valid for, and spelled exactly as the certificate spells it. The id must
+//! equal, byte for byte, one of the certificate's DNS subject alternative
+//! names (so a certificate for `alice` admits `alice` but not `ALICE`,
+//! `Alice` or `alice.`), or match a wildcard SAN such as `*.agents.example`
+//! with one **lowercase** label (`a.agents.example`, not `A.agents.example`),
+//! or be the canonical text form of one of its IP address SANs (`127.0.0.1`,
+//! `::1`). Mesh ids are case-sensitive while DNS names are not, so this
+//! keeps one certificate from claiming several ids. The subject CN is not
+//! used. A `Hello` with any other id is refused with
+//! [`MeshError::PeerIdMismatch`] and the connection is dropped. Peer ids that
+//! are not valid DNS names (for example ones containing `_` or spaces) can
+//! therefore not be used under mutual TLS. Plain TCP and server-only TLS have
+//! no client certificate, so there the id is not bound to anything.
+//!
+//! # Limits
+//!
+//! Every server applies [`ConnectionLimits`] (see [`TcpMesh::with_limits`]):
+//!
+//! * **handshake timeout** (default 10 s): the TLS handshake, the
+//!   shared-secret line and the `Hello` must all arrive within this time of
+//!   the connection being accepted;
+//! * **idle timeout** (default 5 min): a connection that sends no line for
+//!   this long is dropped;
+//! * **max connections** (default 256): connections over the limit are
+//!   closed as soon as they are accepted.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::time::Instant;
 
 use crate::error::{MeshError, Result};
 use crate::local::LocalMesh;
@@ -63,11 +91,65 @@ use crate::message::PeerMessage;
 /// A connection that sends a longer line is dropped.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Time and count limits for inbound connections, used by [`TcpMesh`] and
+/// by [`crate::BusBridge::serve_tls_with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Time from accepting a connection until it is fully set up: TLS
+    /// handshake, then (for [`TcpMesh`]) the shared-secret line and the
+    /// `Hello`. A connection that takes longer is dropped.
+    pub handshake_timeout: Duration,
+    /// Longest wait for the next line once the connection is set up. A
+    /// connection that stays silent longer is dropped.
+    pub idle_timeout: Duration,
+    /// Most connections served at once. A connection accepted while the
+    /// limit is reached is closed at once.
+    pub max_connections: usize,
+}
+
+impl ConnectionLimits {
+    /// Default handshake timeout: 10 seconds.
+    pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default idle timeout: 5 minutes.
+    pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+    /// Default connection limit: 256.
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Self::DEFAULT_HANDSHAKE_TIMEOUT,
+            idle_timeout: Self::DEFAULT_IDLE_TIMEOUT,
+            max_connections: Self::DEFAULT_MAX_CONNECTIONS,
+        }
+    }
+}
+
+/// Take a connection slot, or `None` when the limit is reached.
+pub(crate) fn try_admit(slots: &Arc<Semaphore>, peer: SocketAddr) -> Option<OwnedSlot> {
+    match Arc::clone(slots).try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            tracing::warn!(?peer, "connection limit reached; closing connection");
+            None
+        }
+    }
+}
+
+/// A held connection slot; released on drop.
+pub(crate) type OwnedSlot = tokio::sync::OwnedSemaphorePermit;
+
+/// Checks whether a peer id may be used on this connection (see "Peer
+/// identity under mutual TLS" in the module docs). `None`: no restriction.
+pub(crate) type IdCheck = Option<Box<dyn Fn(&str) -> bool + Send + Sync>>;
+
 /// Per-connection settings shared by every accepted socket.
 #[derive(Clone)]
 struct ConnConfig {
     max_line_bytes: usize,
     shared_secret: Option<Arc<str>>,
+    limits: ConnectionLimits,
 }
 
 impl Default for ConnConfig {
@@ -75,6 +157,7 @@ impl Default for ConnConfig {
         Self {
             max_line_bytes: MAX_LINE_BYTES,
             shared_secret: None,
+            limits: ConnectionLimits::default(),
         }
     }
 }
@@ -114,6 +197,37 @@ impl TcpMesh {
         self
     }
 
+    /// Replace all connection limits at once (see [`ConnectionLimits`]).
+    #[must_use]
+    pub fn with_limits(mut self, limits: ConnectionLimits) -> Self {
+        self.cfg.limits = limits;
+        self
+    }
+
+    /// Set the handshake timeout (default 10 s): TLS handshake, secret line
+    /// and `Hello` must arrive within this time of the accept.
+    #[must_use]
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.cfg.limits.handshake_timeout = timeout;
+        self
+    }
+
+    /// Set the idle timeout (default 5 min): a connection that sends no line
+    /// for this long is dropped.
+    #[must_use]
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.cfg.limits.idle_timeout = timeout;
+        self
+    }
+
+    /// Set the most connections served at once (default 256). Connections
+    /// over the limit are closed when accepted.
+    #[must_use]
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.cfg.limits.max_connections = max;
+        self
+    }
+
     /// Bind to `addr` and serve **plain** TCP connections until cancellation.
     ///
     /// Plain TCP is unauthenticated and unencrypted: use it on trusted
@@ -121,13 +235,23 @@ impl TcpMesh {
     pub async fn serve(self, addr: SocketAddr) -> Result<()> {
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(%addr, "tcp mesh listening (plain)");
+        self.serve_plain_on(listener).await
+    }
+
+    async fn serve_plain_on(self, listener: TcpListener) -> Result<()> {
+        let slots = Arc::new(Semaphore::new(self.cfg.limits.max_connections));
         loop {
             let (socket, peer) = listener.accept().await?;
+            let Some(slot) = try_admit(&slots, peer) else {
+                continue;
+            };
             tracing::debug!(?peer, "tcp peer connected");
             let local = self.local.clone();
             let cfg = self.cfg.clone();
+            let deadline = Instant::now() + cfg.limits.handshake_timeout;
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(socket, local, cfg).await {
+                let _slot = slot;
+                if let Err(e) = handle_connection(socket, local, cfg, None, deadline).await {
                     tracing::warn!(?peer, ?e, "tcp connection ended");
                 }
             });
@@ -140,6 +264,9 @@ impl TcpMesh {
     /// [`rustls::ServerConfig`]. [`tls_server_config`] gives
     /// server-authenticated TLS (any client may connect);
     /// [`tls_server_config_mtls`] requires a client certificate.
+    ///
+    /// With mutual TLS the `Hello` peer id must match the client
+    /// certificate (see the module docs).
     #[cfg(feature = "tls")]
     pub async fn serve_tls(
         self,
@@ -148,19 +275,35 @@ impl TcpMesh {
     ) -> Result<()> {
         let listener = TcpListener::bind(addr).await?;
         tracing::info!(%addr, "tcp mesh listening (tls)");
+        self.serve_tls_on(listener, acceptor).await
+    }
+
+    #[cfg(feature = "tls")]
+    async fn serve_tls_on(
+        self,
+        listener: TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> Result<()> {
+        let slots = Arc::new(Semaphore::new(self.cfg.limits.max_connections));
         loop {
             let (socket, peer) = listener.accept().await?;
+            let Some(slot) = try_admit(&slots, peer) else {
+                continue;
+            };
             let acceptor = acceptor.clone();
             let local = self.local.clone();
             let cfg = self.cfg.clone();
+            let deadline = Instant::now() + cfg.limits.handshake_timeout;
             tokio::spawn(async move {
-                match acceptor.accept(socket).await {
-                    Ok(tls) => {
-                        if let Err(e) = handle_connection(tls, local, cfg).await {
-                            tracing::warn!(?peer, ?e, "tls connection ended");
-                        }
-                    }
-                    Err(e) => tracing::warn!(?peer, ?e, "tls handshake failed"),
+                let _slot = slot;
+                let tls = match tokio::time::timeout_at(deadline, acceptor.accept(socket)).await {
+                    Ok(Ok(tls)) => tls,
+                    Ok(Err(e)) => return tracing::warn!(?peer, ?e, "tls handshake failed"),
+                    Err(_) => return tracing::warn!(?peer, "tls handshake timed out"),
+                };
+                let check = client_cert_id_check(tls.get_ref().1);
+                if let Err(e) = handle_connection(tls, local, cfg, check, deadline).await {
+                    tracing::warn!(?peer, ?e, "tls connection ended");
                 }
             });
         }
@@ -270,6 +413,65 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Peer identity from the client certificate.
+// ---------------------------------------------------------------------------
+
+/// True when `cert` (DER) names the peer id `id` exactly: `cert` is valid
+/// for `id` as a TLS server name **and** `id` is spelled as the certificate
+/// spells it. DNS names match case-insensitively in TLS, but mesh ids are
+/// case-sensitive, so `id` must be byte-equal to a DNS SAN, or be one
+/// lowercase label plus the suffix of a wildcard SAN, or be the canonical
+/// text of an IP address SAN.
+#[cfg(feature = "tls")]
+pub(crate) fn cert_names_peer(cert: &rustls::pki_types::CertificateDer<'_>, id: &str) -> bool {
+    use rustls::pki_types::ServerName;
+
+    let Ok(end_entity) = webpki::EndEntityCert::try_from(cert) else {
+        return false;
+    };
+    let Ok(name) = ServerName::try_from(id) else {
+        return false;
+    };
+    if end_entity.verify_is_valid_for_subject_name(&name).is_err() {
+        return false;
+    }
+    match name {
+        ServerName::DnsName(_) => end_entity
+            .valid_dns_names()
+            .any(|san| dns_san_names_exactly(san, id)),
+        ServerName::IpAddress(ip) => std::net::IpAddr::from(ip).to_string() == id,
+        _ => false,
+    }
+}
+
+/// Whether the DNS SAN `san` names `id` with the exact same spelling. A
+/// wildcard SAN `*.<suffix>` names `<label>.<suffix>` for one non-empty
+/// label written in lowercase.
+#[cfg(feature = "tls")]
+fn dns_san_names_exactly(san: &str, id: &str) -> bool {
+    match san.strip_prefix("*.") {
+        None => san == id,
+        Some(suffix) => id
+            .strip_suffix(suffix)
+            .and_then(|head| head.strip_suffix('.'))
+            .is_some_and(|label| {
+                !label.is_empty()
+                    && !label.contains('.')
+                    && !label.bytes().any(|b| b.is_ascii_uppercase())
+            }),
+    }
+}
+
+/// The id check for a TLS connection: bound to the leaf client certificate
+/// when the client presented one (rustls only reports certificates its
+/// verifier accepted), otherwise none.
+#[cfg(feature = "tls")]
+pub(crate) fn client_cert_id_check(conn: &rustls::ServerConnection) -> IdCheck {
+    let leaf = conn.peer_certificates()?.first()?.clone().into_owned();
+    Some(Box::new(move |id: &str| cert_names_peer(&leaf, id)))
+}
+
+// ---------------------------------------------------------------------------
 // Bounded line reader, shared with the bus bridge.
 // ---------------------------------------------------------------------------
 
@@ -312,13 +514,21 @@ where
 // Generic connection handler — works over plain TCP and TLS streams.
 // ---------------------------------------------------------------------------
 
-async fn handle_connection<S>(socket: S, local: LocalMesh, cfg: ConnConfig) -> Result<()>
+/// Serve one connection. `check` restricts the `Hello` id; `deadline` is
+/// when the handshake (secret + `Hello`) must be complete.
+async fn handle_connection<S>(
+    socket: S,
+    local: LocalMesh,
+    cfg: ConnConfig,
+    check: IdCheck,
+    deadline: Instant,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut reader = BufReader::new(socket);
     let mut joined: Option<String> = None;
-    let outcome = read_messages(&mut reader, &local, &cfg, &mut joined).await;
+    let outcome = read_messages(&mut reader, &local, &cfg, &check, deadline, &mut joined).await;
     // Always release the id this connection registered, also on error.
     if let Some(id) = joined {
         let _ = local.leave(&id).await;
@@ -330,6 +540,8 @@ async fn read_messages<R>(
     reader: &mut R,
     local: &LocalMesh,
     cfg: &ConnConfig,
+    check: &IdCheck,
+    deadline: Instant,
     joined: &mut Option<String>,
 ) -> Result<()>
 where
@@ -341,8 +553,21 @@ where
     // what marks the peer id as in use for `LocalMesh::try_join`.
     let mut session = None;
     loop {
-        if !read_line_capped(reader, &mut line, cfg.max_line_bytes).await? {
-            return Ok(());
+        // Until the `Hello` is in, the handshake deadline applies; after
+        // that, the idle timeout per line.
+        let (limit, phase) = if session.is_none() {
+            (deadline, "handshake")
+        } else {
+            (Instant::now() + cfg.limits.idle_timeout, "idle")
+        };
+        let read = read_line_capped(reader, &mut line, cfg.max_line_bytes);
+        match tokio::time::timeout_at(limit, read).await {
+            Ok(more) => {
+                if !more? {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Err(MeshError::Timeout(phase)),
         }
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
@@ -374,6 +599,9 @@ where
                     "first message must be hello"
                 )));
             };
+            if check.as_ref().is_some_and(|allows| !allows(from)) {
+                return Err(MeshError::PeerIdMismatch(from.clone()));
+            }
             let (peer, handle) = local
                 .try_join(from.clone(), capabilities.clone(), Vec::new())
                 .await?;
@@ -529,6 +757,11 @@ mod tests {
     use serde_json::json;
     use std::net::Ipv4Addr;
 
+    /// A handshake deadline far enough away not to matter.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     fn caps(name: &str) -> Vec<PeerCapability> {
         vec![PeerCapability {
             name: name.into(),
@@ -552,7 +785,8 @@ mod tests {
             while let Ok((socket, _)) = listener.accept().await {
                 let local = local_clone.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(socket, local, ConnConfig::default()).await;
+                    let _ =
+                        handle_connection(socket, local, ConnConfig::default(), None, far()).await;
                 });
             }
         });
@@ -632,7 +866,9 @@ mod tests {
                 tokio::spawn(async move {
                     match acceptor.accept(socket).await {
                         Ok(tls) => {
-                            let _ = handle_connection(tls, local, ConnConfig::default()).await;
+                            let _ =
+                                handle_connection(tls, local, ConnConfig::default(), None, far())
+                                    .await;
                         }
                         Err(e) => tracing::warn!(?peer, ?e, "tls handshake failed in test"),
                     }
@@ -686,7 +922,7 @@ mod tests {
         cfg: ConnConfig,
     ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let task = tokio::spawn(handle_connection(server, local.clone(), cfg));
+        let task = tokio::spawn(handle_connection(server, local.clone(), cfg, None, far()));
         (client, task)
     }
 
@@ -843,7 +1079,7 @@ mod tests {
         let local_clone = local.clone();
         let accept = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            handle_connection(socket, local_clone, cfg).await
+            handle_connection(socket, local_clone, cfg, None, far()).await
         });
         let client = TcpMesh::connect_with_secret(addr, "s3cret", hello("remote"))
             .await
@@ -851,6 +1087,172 @@ mod tests {
         wait_for_peers(&local, 1).await;
         drop(client);
         accept.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_drops_a_silent_connection() {
+        let local = LocalMesh::new();
+        let (client, server) = tokio::io::duplex(1024);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let res =
+            handle_connection(server, local.clone(), ConnConfig::default(), None, deadline).await;
+        assert!(
+            matches!(res, Err(MeshError::Timeout("handshake"))),
+            "{res:?}"
+        );
+        drop(client);
+        assert_eq!(local.peer_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_drops_a_quiet_peer_and_frees_its_id() {
+        let local = LocalMesh::new();
+        let cfg = ConnConfig {
+            limits: ConnectionLimits {
+                idle_timeout: Duration::from_millis(50),
+                ..ConnectionLimits::default()
+            },
+            ..ConnConfig::default()
+        };
+        let (mut client, task) = pipe(&local, cfg);
+        write_msg(&mut client, &hello("quiet")).await;
+        let res = task.await.unwrap();
+        assert!(matches!(res, Err(MeshError::Timeout("idle"))), "{res:?}");
+        assert_eq!(local.peer_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn connections_over_the_limit_are_closed() {
+        use tokio::io::AsyncReadExt;
+
+        let local = LocalMesh::new();
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = TcpMesh::new(local.clone()).with_max_connections(1);
+        let task = tokio::spawn(server.serve_plain_on(listener));
+
+        let first = TcpMesh::connect(addr, hello("first")).await.unwrap();
+        wait_for_peers(&local, 1).await;
+
+        // The second connection is closed by the server: reading sees EOF.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .expect("server closes the extra connection")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Once the first one leaves, a new connection is served again.
+        drop(first);
+        wait_for_peers(&local, 0).await;
+        let _third = TcpMesh::connect(addr, hello("third")).await.unwrap();
+        wait_for_peers(&local, 1).await;
+        task.abort();
+    }
+
+    /// mTLS: the `Hello` id must be a name in the client certificate.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn mtls_binds_the_peer_id_to_the_client_certificate() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let pki = test_pki::Pki::new();
+        let local = LocalMesh::new();
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(pki.server_mtls()));
+        let task = tokio::spawn(TcpMesh::new(local.clone()).serve_tls_on(listener, acceptor));
+
+        let connector = || {
+            TlsConnector::from(Arc::new(
+                tls_client_config_mtls(
+                    pki.server_cert.as_bytes(),
+                    pki.client_cert.as_bytes(),
+                    pki.client_key.as_bytes(),
+                )
+                .unwrap(),
+            ))
+        };
+        let name = || ServerName::try_from("localhost").unwrap();
+
+        // The certificate names "client" (DNS SAN): any other id is refused.
+        let _intruder = TcpMesh::connect_tls(addr, hello("other"), name(), connector())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(local.peer_count().await, 0, "mismatched id must not join");
+
+        let _client = TcpMesh::connect_tls(addr, hello("client"), name(), connector())
+            .await
+            .unwrap();
+        wait_for_peers(&local, 1).await;
+        task.abort();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn cert_name_matching() {
+        let pki = test_pki::Pki::new();
+        let der = rustls_pemfile::certs(&mut pki.client_cert.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(cert_names_peer(&der, "client"));
+        assert!(!cert_names_peer(&der, "client2"));
+        assert!(!cert_names_peer(&der, "Client "));
+        assert!(!cert_names_peer(&der, "not a dns name"));
+        assert!(!cert_names_peer(&der, ""));
+        // DNS matching is case-insensitive, mesh ids are not: one
+        // certificate must not admit several spellings of its id.
+        assert!(!cert_names_peer(&der, "CLIENT"));
+        assert!(!cert_names_peer(&der, "Client"));
+        assert!(!cert_names_peer(&der, "client."));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn cert_name_matching_wildcards_and_ips() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "*.agents.example".to_string(),
+            "Mixed".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ])
+        .unwrap();
+        let der = cert.cert.der().clone();
+        assert!(cert_names_peer(&der, "a.agents.example"));
+        assert!(!cert_names_peer(&der, "A.agents.example"));
+        assert!(!cert_names_peer(&der, "a.AGENTS.example"));
+        assert!(!cert_names_peer(&der, "a.agents.example."));
+        assert!(!cert_names_peer(&der, "x.a.agents.example"));
+        assert!(!cert_names_peer(&der, "agents.example"));
+        // A SAN spelled with capitals is matched only as spelled.
+        assert!(cert_names_peer(&der, "Mixed"));
+        assert!(!cert_names_peer(&der, "mixed"));
+        // IP SANs: only the canonical text form.
+        assert!(cert_names_peer(&der, "127.0.0.1"));
+        assert!(cert_names_peer(&der, "::1"));
+        assert!(!cert_names_peer(&der, "0:0:0:0:0:0:0:1"));
+        assert!(!cert_names_peer(&der, "127.0.0.2"));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn dns_san_exact_rules() {
+        assert!(dns_san_names_exactly("alice", "alice"));
+        assert!(!dns_san_names_exactly("alice", "ALICE"));
+        assert!(dns_san_names_exactly("*.m", "bob.m"));
+        assert!(!dns_san_names_exactly("*.m", ".m"));
+        assert!(!dns_san_names_exactly("*.m", "Bob.m"));
+        assert!(!dns_san_names_exactly("*.m", "a.b.m"));
+        assert!(!dns_san_names_exactly("*.m", "xm"));
     }
 
     /// mTLS: a client with a certificate from the client CA is accepted, a

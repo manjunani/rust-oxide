@@ -1,7 +1,7 @@
 //! Emit a `Cargo.toml` for the generated crate.
 
 use crate::emit::safe;
-use crate::ir::{ApiKind, ApiSpec};
+use crate::ir::{ApiKind, ApiSpec, BodyEncoding};
 
 /// Render the `Cargo.toml` contents.
 pub fn render(spec: &ApiSpec) -> String {
@@ -16,7 +16,12 @@ pub fn render(spec: &ApiSpec) -> String {
     deps.push_str("tokio = { version = \"1\", features = [\"full\"] }\n");
     deps.push_str("anyhow = \"1\"\n");
     if needs_http {
-        deps.push_str("reqwest = { version = \"0.12\", features = [\"json\", \"rustls-tls\"], default-features = false }\n");
+        let multipart = spec
+            .operations
+            .iter()
+            .any(|op| matches!(op.body_encoding, BodyEncoding::Multipart { .. }));
+        let extra = if multipart { ", \"multipart\"" } else { "" };
+        deps.push_str(&format!("reqwest = {{ version = \"0.12\", features = [\"json\", \"rustls-tls\"{extra}], default-features = false }}\n"));
     }
     if spec.operations.iter().any(|op| op.streaming.is_streaming()) {
         deps.push_str("futures-util = \"0.3\"\n");

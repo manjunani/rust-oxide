@@ -1,6 +1,6 @@
 //! Conflict resolution strategies for incoming deltas.
 //!
-//! When a [`Delta`](crate::event::Delta) arrives for a record that already
+//! When a [`Delta`] arrives for a record that already
 //! exists in the local mirror, the [`MirrorStore`](crate::store::MirrorStore)
 //! asks a [`ConflictStrategy`] what to do. The strategy returns a
 //! [`ConflictResolution`] which is one of:
@@ -67,7 +67,7 @@ impl ConflictStrategy for LastWriteWins {
     }
 }
 
-/// Apply the incoming delta only if its [`Provenance::confidence`] is
+/// Apply the incoming delta only if its [`Provenance::confidence`](crate::event::Provenance::confidence) is
 /// greater than or equal to the existing record's confidence.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HighestConfidence;

@@ -33,14 +33,17 @@
 //! * **Pointers** — every pointer / length the guest hands back is range-checked
 //!   against its memory; a bad one is an error, never a host panic.
 //!
-//! Calls are synchronous and hold a lock on the instance. From async code, run
-//! them on a blocking thread (`tokio::task::spawn_blocking`); the fuel budget
-//! bounds how long that thread can be held.
+//! The plain calls are synchronous and hold a lock on the instance. From
+//! async code use [`WasmExecutor::call_i32_to_i32_async`] /
+//! [`WasmExecutor::call_json_async`] (on an `Arc<WasmExecutor>`), which run
+//! the guest on Tokio's blocking thread pool so a long guest call cannot
+//! block a runtime thread; the fuel budget bounds how long that blocking
+//! thread can be held.
 
 #![cfg(feature = "wasmtime-runtime")]
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
@@ -263,11 +266,58 @@ impl WasmExecutor {
         Ok(output)
     }
 
+    /// Async form of [`Self::call_i32_to_i32`]: runs the guest on Tokio's
+    /// blocking thread pool (`spawn_blocking`), so a long guest call never
+    /// blocks a runtime worker thread. The executor is shared through an
+    /// [`Arc`] because the blocking task must own a handle to it.
+    ///
+    /// The fuel budget still bounds the call; dropping the returned future
+    /// does not stop a guest that is already running (it runs until it
+    /// returns or runs out of fuel).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call_i32_to_i32`], plus an error if the blocking task
+    /// panics or the runtime is shutting down.
+    pub async fn call_i32_to_i32_async(self: &Arc<Self>, name: &str, arg: i32) -> Result<i32> {
+        let this = Arc::clone(self);
+        let name = name.to_owned();
+        run_blocking(move || this.call_i32_to_i32(&name, arg)).await
+    }
+
+    /// Async form of [`Self::call_json`], run on Tokio's blocking thread pool
+    /// like [`Self::call_i32_to_i32_async`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call_json`], plus an error if the blocking task panics or
+    /// the runtime is shutting down.
+    pub async fn call_json_async(
+        self: &Arc<Self>,
+        method: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let this = Arc::clone(self);
+        let method = method.to_owned();
+        run_blocking(move || this.call_json(&method, &input)).await
+    }
+
     /// Underlying wasmtime engine, for callers that want to share it with
     /// other modules.
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
+}
+
+/// Run a synchronous guest call on the blocking thread pool.
+async fn run_blocking<T, F>(f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| KernelError::Other(anyhow::anyhow!("wasm call task: {e}")))?
 }
 
 fn to_kernel(err: impl std::fmt::Debug) -> KernelError {
@@ -598,5 +648,53 @@ mod tests {
         let exec = WasmExecutor::from_bytes(&bytes).unwrap();
         // Default cap is 64 MiB = 1024 pages.
         assert_eq!(exec.call_i32_to_i32("grow", 2000).unwrap(), -1);
+    }
+
+    // -------------------------------------------------------------------
+    // Async entry points (S-30)
+    // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn async_calls_return_the_same_results() {
+        let exec = Arc::new(WasmExecutor::from_bytes(&add_one_wat()).unwrap());
+        assert_eq!(exec.call_i32_to_i32_async("add_one", 41).await.unwrap(), 42);
+        assert!(exec.call_i32_to_i32_async("nope", 1).await.is_err());
+
+        let exec = Arc::new(WasmExecutor::from_bytes(&echo_abi_wat()).unwrap());
+        let out = exec
+            .call_json_async("echo", serde_json::json!({"hello": "world"}))
+            .await
+            .unwrap();
+        assert_eq!(out["ok"], serde_json::Value::Bool(true));
+    }
+
+    /// On a single-threaded runtime a synchronous guest call would stall
+    /// every other task until it returns. The async entry point must leave
+    /// the runtime thread free: a 20 ms timer fires while the guest spins.
+    #[tokio::test(flavor = "current_thread")]
+    async fn long_async_call_does_not_block_the_runtime_thread() {
+        let bytes = wat::parse_str(
+            r#"(module (func (export "spin") (param i32) (result i32)
+                 (loop $l (br $l)) unreachable))"#,
+        )
+        .unwrap();
+        let limits = WasmLimits {
+            fuel: 300_000_000,
+            ..WasmLimits::default()
+        };
+        let exec = Arc::new(WasmExecutor::from_bytes_with_limits(&bytes, limits).unwrap());
+
+        let call = exec.call_i32_to_i32_async("spin", 0);
+        tokio::pin!(call);
+        let timer_first = tokio::select! {
+            biased;
+            _ = &mut call => false,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => true,
+        };
+        assert!(timer_first, "the guest call blocked the runtime thread");
+
+        // The fuel budget still stops the guest.
+        let err = call.await.unwrap_err();
+        assert!(format!("{err}").contains("fuel"), "got: {err}");
     }
 }

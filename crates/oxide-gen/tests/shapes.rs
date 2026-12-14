@@ -92,14 +92,51 @@ fn referenced_and_path_level_parameters_are_resolved() {
 }
 
 #[test]
-fn non_json_request_bodies_are_left_out() {
+fn form_and_multipart_request_bodies_are_sent() {
     let lib = openapi_lib(
-        r#""paths": { "/charge": { "post": { "operationId": "charge",
-            "requestBody": { "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object" } } } },
-            "responses": { "200": { "description": "ok" } } } } }"#,
+        r##""paths": {
+            "/charge": { "post": { "operationId": "charge",
+              "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object" } } } },
+              "responses": { "200": { "description": "ok" } } } },
+            "/files": { "post": { "operationId": "upload",
+              "requestBody": { "content": { "multipart/form-data": { "schema": { "$ref": "#/components/schemas/Upload" } } } },
+              "responses": { "200": { "description": "ok" } } } } },
+          "components": { "schemas": { "Upload": { "type": "object", "properties": {
+            "file": { "type": "string", "format": "binary" }, "purpose": { "type": "string" } } } } }"##,
     );
+    for line in [
+        "pub async fn charge(&self, body: serde_json::Value) -> anyhow::Result<serde_json::Value> {",
+        "{ let v = &body; req = req.form(&Self::oxide_form_pairs(&serde_json::to_value(v)?)); }",
+        "pub async fn upload(&self, body: Option<Upload>) -> anyhow::Result<serde_json::Value> {",
+        "if let Some(v) = body.as_ref() { req = req.multipart(Self::oxide_multipart(&serde_json::to_value(v)?, &[\"file\"])?); }",
+        "fn oxide_form_pairs(value: &serde_json::Value) -> Vec<(String, String)> {",
+        "fn oxide_multipart(value: &serde_json::Value, binary_fields: &[&str])",
+    ] {
+        assert!(lib.contains(line), "missing `{line}`\n{lib}");
+    }
+}
+
+#[test]
+fn json_bodies_need_no_form_helpers_and_raw_bodies_are_left_out() {
+    let lib = openapi_lib(
+        r#""paths": {
+            "/a": { "post": { "operationId": "a",
+              "requestBody": { "required": true, "content": {
+                "application/x-www-form-urlencoded": { "schema": { "type": "object" } },
+                "application/json": { "schema": { "type": "object" } } } },
+              "responses": { "200": { "description": "ok" } } } },
+            "/b": { "post": { "operationId": "b",
+              "requestBody": { "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } },
+              "responses": { "200": { "description": "ok" } } } } }"#,
+    );
+    // JSON wins when a body offers both.
     assert!(
-        lib.contains("pub async fn charge(&self) -> anyhow::Result<serde_json::Value> {"),
+        lib.contains("{ let v = &body; req = req.json(v); }"),
+        "{lib}"
+    );
+    assert!(!lib.contains("oxide_form_pairs"), "{lib}");
+    assert!(
+        lib.contains("pub async fn b(&self) -> anyhow::Result<serde_json::Value> {"),
         "{lib}"
     );
 }
@@ -222,16 +259,23 @@ fn graphql_interfaces_unions_and_scalars() {
         // User -> Repo -> User is a cycle; so is User -> User.
         "pub best: Option<Box<Repo>>,",
         "pub manager: Option<Box<User>>,",
-        "pub owner: Box<User>,",
+        // An object-typed field can be left out of a default selection
+        // set, so it is optional even when the schema says `User!`.
+        "pub owner: Option<Box<User>>,",
         // `Topic` is not defined anywhere.
         "pub topics: Option<Vec<serde_json::Value>>,",
-        "pub async fn node(&self, id: String) -> anyhow::Result<Node> {",
+        // `node` is nullable: no such node gives `None`.
+        "pub async fn node(&self, id: String) -> anyhow::Result<Option<Node>> {",
         // An argument named like a generated local is renamed; the GraphQL
         // document and the variables keep the schema's names.
         "pub async fn search(&self, query_2: String, first_name: Option<String>) -> anyhow::Result<Vec<SearchResult>> {",
         "vars.insert(\"query\".to_string(), serde_json::to_value(&query_2)?);",
         "vars.insert(\"firstName\".to_string(), serde_json::to_value(v)?);",
         "search(query: $query, firstName: $firstName)",
+        // Variables use the schema's GraphQL types; the union selects
+        // `__typename`, the interface its fields.
+        "query search($query: String!, $firstName: String) { search(query: $query, firstName: $firstName) { __typename } }",
+        "query node($id: ID!) { node(id: $id) { id } }",
     ] {
         assert!(lib.contains(line), "missing `{line}`\n{lib}");
     }

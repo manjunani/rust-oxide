@@ -1,0 +1,20 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Flags", "version": "1.0.0" },
+  "servers": [{ "url": "http://127.0.0.1:9" }],
+  "paths": {
+    "/items": {
+      "get": {
+        "operationId": "listItems",
+        "parameters": [
+          { "name": "strict", "in": "query", "required": true, "schema": { "type": "boolean" } },
+          { "name": "verbose", "in": "query", "schema": { "type": "boolean" } },
+          { "name": "ids", "in": "query", "schema": { "type": "array", "items": { "type": "integer" } } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          { "name": "tags", "in": "query", "schema": { "type": "array", "items": { "type": "string" } } }
+        ],
+        "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    }
+  }
+}

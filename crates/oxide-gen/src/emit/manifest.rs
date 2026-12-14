@@ -1,7 +1,7 @@
 //! Emit `module.json` — the manifest that the `oxide-k` kernel consumes when
 //! discovering generated crates as modules.
 //!
-//! The shape mirrors [`oxide_k::module::ModuleMetadata`] plus extra fields that
+//! The shape mirrors `oxide_k::module::ModuleMetadata` plus extra fields that
 //! help the kernel locate the generated CLI binary and its skill / MCP
 //! descriptors.
 
