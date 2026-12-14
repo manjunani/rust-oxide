@@ -82,7 +82,7 @@ single chunk.
 
 ## Results
 
-Output of `cargo run -p oxide-compress --example token_report` on 2026-12-12,
+Output of `cargo run -p oxide-compress --example token_report` on 2026-12-14,
 copied without edits:
 
 ### Before / after
@@ -98,14 +98,13 @@ copied without edits:
 | api_order_detail.json | `select_fields(data)` (default) | 17026 → 1211 | 17026 → 1211 | 4257 → 303 | 92.9% | 8800 → 622 | 92.9% | 1 | 5/5 |
 | api_product_list.json | `select_fields(sku, name, price_minor, currency, in_stock)` (default) | 26319 → 3209 | 26319 → 3209 | 6580 → 803 | 87.8% | 13707 → 1722 | 87.4% | 1 | 4/4 |
 | api_search_envelope.json | `select_fields(total, results)` (default) | 18277 → 16994 | 18277 → 16994 | 4570 → 4249 | 7.0% | 9513 → 8856 | 6.9% | 1 | 3/3 |
-| runbook.md | `strip_metadata` (default) | 4032 → 3985 | 4032 → 3985 | 1008 → 997 | 1.1% | 1232 → 1226 | 0.5% | 1 | 4/5 |
+| runbook.md | `strip_metadata` (default) | 4032 → 3999 | 4032 → 3999 | 1008 → 1000 | 0.8% | 1232 → 1232 | 0.0% | 1 | 5/5 |
 | runbook.md | `chunk_text(2000)` | 4032 → 3967 | 4032 → 3967 | 1008 → 1003 | 0.5% | 1232 → 1232 | 0.0% | 33 | 5/5 |
-| runbook.md | `strip_metadata + chunk_text(2000)` | 4032 → 3983 | 4032 → 3983 | 1008 → 997 | 1.1% | 1232 → 1226 | 0.5% | 3 | 4/5 |
+| runbook.md | `strip_metadata + chunk_text(2000)` | 4032 → 3997 | 4032 → 3997 | 1008 → 1001 | 0.7% | 1232 → 1232 | 0.0% | 3 | 5/5 |
 
 ### Must-keep strings lost
 
-- runbook.md / `strip_metadata`: lost `kubectl rollout undo deployment/<service-name> -n payments`
-- runbook.md / `strip_metadata + chunk_text(2000)`: lost `kubectl rollout undo deployment/<service-name> -n payments`
+None.
 
 ### Script, style and comment elements in the HTML samples
 
@@ -123,8 +122,8 @@ copied without edits:
 | lettered list item | `Choose (a), (b) or (c).` | `Choose (a), (b) or .` |
 | boilerplate phrase used as content | `Our privacy policy changed on 1 May.` | `Our changed on 1 May.` |
 | bare `<` and `>` in prose | `Alert if p95 < 400 ms or load > 0.9` | `Alert if p95 < 400 ms or load > 0.9` |
-| placeholder in angle brackets | `ssh <user>@<host>` | `ssh @` |
-| generic type in plain text | `returns Vec<String> on success` | `returns Vec on success` |
+| placeholder in angle brackets | `ssh <user>@<host>` | `ssh <user>@<host>` |
+| generic type in plain text | `returns Vec<String> on success` | `returns Vec<String> on success` |
 | inline tag before punctuation | `Price: <b>$129.00</b>, in stock.` | `Price: $129.00 , in stock.` |
 | highlighted code | `<code><span class="k">raise</span> NoRetry(<span class="s">"gone"</span>)</code>` | `raise NoRetry( "gone" )` |
 | script and style bodies | `<style>p{color:red}</style><script>var a=1;</script><p>Body</p>` | `Body` |
@@ -159,7 +158,7 @@ copied without edits:
   - Bare array of objects, 5 of 15 keys kept: 88% saved.
   - List inside an envelope (`results`): 7% saved. The per-item metadata inside
     `results` cannot be removed, because there is no nested or path selection.
-- **Markdown control:** about 1% saved, as expected. `strip_metadata` only
+- **Markdown control:** under 1% saved, as expected. `strip_metadata` only
   collapses whitespace here.
 - **`chunk_text`:** no saving (0% to 0.5%, from trimmed whitespace). It is a
   splitter. On its own on the Markdown file it returned 33 chunks, one per
@@ -186,20 +185,23 @@ copied without edits:
    kept as text instead of swallowing the rest. Unit tests cover both. The
    cost: HTML that was cut off in the middle of a script keeps that partial
    script text (probe "HTML cut off inside a script").
-3. **Open: text shaped like a tag is removed from plain text.** The must-keep
-   string `kubectl rollout undo deployment/<service-name> -n payments` is
-   still lost in default mode: `<service-name>` is removed, which leaves a
-   command that looks complete but is wrong. The same happens to
-   `ssh <user>@<host>` and `Vec<String>` (probe table). There is no small fix:
-   the function cannot tell a placeholder from an unknown HTML tag. The test
-   records this loss in `KNOWN_LOSSES` and fails if that list and the real
-   losses ever differ, in either direction. Do not run `strip_metadata` on
-   plain text or Markdown that may contain angle brackets.
+3. **Fixed: text shaped like a tag was removed from plain text.** The
+   must-keep string `kubectl rollout undo deployment/<service-name> -n payments`
+   used to be lost in default mode (`<service-name>` was removed, which left a
+   command that looked complete but was wrong), and so were `ssh <user>@<host>`
+   and `Vec<String>`. Now a `<name>` counts as a tag only if `name` is an HTML,
+   SVG or MathML element, or if it has an attribute (`=`), closes itself
+   (`/>`), or its matching opening or closing tag is also in the input (so
+   custom elements such as `<my-card>…</my-card>` in real HTML still go). The
+   HTML samples give the same output as before, and `KNOWN_LOSSES` in the test
+   is empty. What is left: a placeholder that happens to be an element name
+   (`<a>`, `<b>`, `<p>`, `<code>`, `<time>`) or that appears both opened and
+   closed (`<T>` … `</T>`) is still removed. Unit tests cover both sides.
 4. **Open: plain text that mentions an opening and a closing tag loses the
    words in between.** "Wrap it in `<script>` and close it with `</script>`
    before the body ends" becomes "Wrap it in before the body ends" (probe
-   table). This is the same root cause as finding 3 and has the same advice.
-   In real HTML such mentions are escaped (`&lt;script&gt;`) and are safe.
+   table). Do not run `strip_metadata` on plain text or Markdown that mentions
+   tags by name. In real HTML such mentions are escaped (`&lt;script&gt;`) and are safe.
 5. **Open, by design: values that exist only in JSON-LD are lost.** JSON-LD
    lives in a `<script>` element, so it is removed. A page that shows its
    price only in structured data loses the price (probe "value that exists

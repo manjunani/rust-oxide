@@ -1,0 +1,50 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Clashes", "version": "1.0.0" },
+  "paths": {
+    "/pets/{petId}": {
+      "get": {
+        "operationId": "getPet",
+        "parameters": [
+          { "name": "petId", "in": "path", "required": true, "schema": { "type": "integer" } },
+          { "name": "pet_id", "in": "query", "schema": { "type": "string" } },
+          { "name": "type", "in": "query", "schema": { "type": "string" } },
+          { "name": "type_", "in": "query", "schema": { "type": "string" } },
+          { "name": "help", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/pet" } } } } }
+      }
+    },
+    "/pets": {
+      "post": {
+        "operationId": "get_pet",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } },
+        "responses": { "200": { "description": "ok", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } } } }
+      }
+    },
+    "/other": {
+      "get": {
+        "operationId": "GetPet",
+        "parameters": [ { "name": "status", "in": "query", "schema": { "$ref": "#/components/schemas/Status" } } ],
+        "responses": { "200": { "description": "ok" } }
+      }
+    },
+    "/help": {
+      "get": { "operationId": "help", "responses": { "200": { "description": "ok" } } }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Pet": {
+        "type": "object",
+        "properties": {
+          "petId": { "type": "integer" },
+          "pet_id": { "type": "string" },
+          "pet-id": { "type": "boolean" }
+        }
+      },
+      "pet": { "type": "object", "properties": { "name": { "type": "string" } } },
+      "Status": { "type": "string", "enum": ["a-b", "a_b", "AB", "help"] }
+    }
+  }
+}

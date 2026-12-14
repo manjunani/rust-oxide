@@ -13,7 +13,7 @@ name = "oxide_mesh"
 path = "src/lib.rs"
 
 [features]
-tls    = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile"]
+tls    = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:webpki"]
 libp2p = ["dep:libp2p", "dep:futures"]
 
 [dependencies]
@@ -29,6 +29,8 @@ uuid           = { workspace = true }
 tokio-rustls   = { version = "0.26", optional = true }
 rustls         = { version = "0.23", features = ["aws_lc_rs"], optional = true }
 rustls-pemfile = { version = "2",    optional = true }
+# Only to read the names a client certificate is valid for (peer id binding).
+webpki         = { package = "rustls-webpki", version = "0.103", optional = true, default-features = false, features = ["std"] }
 libp2p         = { version = "0.57", optional = true, features = [
     "gossipsub", "kad", "identify", "noise", "yamux", "tcp", "tokio", "macros",
 ] }

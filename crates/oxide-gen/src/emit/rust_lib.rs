@@ -5,8 +5,8 @@ use std::fmt::Write;
 
 use crate::emit::safe::{self, doc_lines, md_code, plain_ident, rust_format_literal, rust_str};
 use crate::ir::{
-    ApiKind, ApiSpec, EnumVariant, Field, HttpMethod, Operation, Param, ParamLocation, ProtoBundle,
-    Protocol, StreamingMode, TypeDef,
+    ApiKind, ApiSpec, BodyEncoding, EnumVariant, Field, HttpMethod, Operation, Param,
+    ParamLocation, ProtoBundle, Protocol, StreamingMode, TypeDef,
 };
 
 /// Render the full `lib.rs` contents.
@@ -257,6 +257,27 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
         writeln!(out).unwrap();
         out.push_str(PARAM_VALUES_HELPER);
     }
+    let body_encodings: Vec<&BodyEncoding> = spec
+        .operations
+        .iter()
+        .filter(|op| {
+            op.protocol == Protocol::Rest
+                && !op.streaming.is_streaming()
+                && op.params.iter().any(|p| p.location == ParamLocation::Body)
+        })
+        .map(|op| &op.body_encoding)
+        .collect();
+    if body_encodings.iter().any(|e| **e != BodyEncoding::Json) {
+        writeln!(out).unwrap();
+        out.push_str(FORM_HELPER);
+    }
+    if body_encodings
+        .iter()
+        .any(|e| matches!(e, BodyEncoding::Multipart { .. }))
+    {
+        writeln!(out).unwrap();
+        out.push_str(MULTIPART_HELPER);
+    }
 
     writeln!(out, "}}").unwrap();
 }
@@ -277,6 +298,76 @@ const PARAM_VALUES_HELPER: &str = r#"    /// Text form of a query, header or pat
             Ok(serde_json::Value::Null) | Err(_) => Vec::new(),
             Ok(other) => vec![text(other)],
         }
+    }
+"#;
+
+/// Helper added to `impl Client` when a body is sent as a form or as
+/// multipart: flattens a JSON value into `key=value` pairs with bracket keys
+/// for nested objects and arrays (`a[b]`, `a[0]`), as Stripe and `qs` do.
+const FORM_HELPER: &str = r#"    /// Flatten `value` into form pairs. Objects and arrays nest with bracket
+    /// keys (`metadata[k]=v`, `items[0][price]=p`); `null` is left out.
+    fn oxide_form_pairs(value: &serde_json::Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        match value {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    Self::oxide_form_walk(k.clone(), v, &mut out);
+                }
+            }
+            serde_json::Value::Null => {}
+            other => Self::oxide_form_walk(String::from("body"), other, &mut out),
+        }
+        out
+    }
+
+    fn oxide_form_walk(key: String, value: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    Self::oxide_form_walk(format!("{key}[{k}]"), v, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    Self::oxide_form_walk(format!("{key}[{i}]"), v, out);
+                }
+            }
+            serde_json::Value::String(s) => out.push((key, s.clone())),
+            other => out.push((key, other.to_string())),
+        }
+    }
+"#;
+
+/// Helper added to `impl Client` when a body is sent as `multipart/form-data`.
+const MULTIPART_HELPER: &str = r#"    /// Build a multipart form from a JSON object. The `binary_fields` become
+    /// file parts (a JSON array of bytes, or a string sent as its UTF-8
+    /// bytes); every other property becomes text parts with bracket keys.
+    fn oxide_multipart(value: &serde_json::Value, binary_fields: &[&str]) -> anyhow::Result<reqwest::multipart::Form> {
+        let serde_json::Value::Object(map) = value else {
+            anyhow::bail!("a multipart body must be a JSON object");
+        };
+        let mut form = reqwest::multipart::Form::new();
+        for (key, v) in map {
+            if binary_fields.contains(&key.as_str()) {
+                let bytes: Vec<u8> = match v {
+                    serde_json::Value::Null => continue,
+                    serde_json::Value::String(s) => s.clone().into_bytes(),
+                    other => serde_json::from_value(other.clone())?,
+                };
+                let part = reqwest::multipart::Part::bytes(bytes)
+                    .file_name(key.clone())
+                    .mime_str("application/octet-stream")?;
+                form = form.part(key.clone(), part);
+            } else {
+                let mut pairs = Vec::new();
+                Self::oxide_form_walk(key.clone(), v, &mut pairs);
+                for (k, text) in pairs {
+                    form = form.text(k, text);
+                }
+            }
+        }
+        Ok(form)
     }
 "#;
 
@@ -501,12 +592,29 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
 
     // Body.
     if let Some(body) = op.params.iter().find(|p| p.location == ParamLocation::Body) {
+        // `v` is a reference to the body value in every branch.
+        let send = match &op.body_encoding {
+            BodyEncoding::Json => "req = req.json(v);".to_string(),
+            BodyEncoding::Form => {
+                "req = req.form(&Self::oxide_form_pairs(&serde_json::to_value(v)?));".to_string()
+            }
+            BodyEncoding::Multipart { binary_fields } => {
+                let fields = binary_fields
+                    .iter()
+                    .map(|f| rust_str(f))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "req = req.multipart(Self::oxide_multipart(&serde_json::to_value(v)?, &[{fields}])?);"
+                )
+            }
+        };
         if body.required {
-            writeln!(out, "        req = req.json(&{});", body.name).unwrap();
+            writeln!(out, "        {{ let v = &{}; {send} }}", body.name).unwrap();
         } else {
             writeln!(
                 out,
-                "        if let Some(v) = {n}.as_ref() {{ req = req.json(v); }}",
+                "        if let Some(v) = {n}.as_ref() {{ {send} }}",
                 n = body.name
             )
             .unwrap();
@@ -543,9 +651,9 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
         .collect::<Vec<_>>()
         .join("\n        ");
 
-    // Build the GraphQL operation string. We synthesize a minimal query that
-    // returns the operation's top-level field; deep selection sets are out of
-    // scope for the basic generator (callers can hand-edit if they need them).
+    // The GraphQL operation string: the parser's document (schema types for
+    // variables, a default selection set). Hand-built IR without one gets a
+    // minimal document without a selection set.
     let op_word = match op.http_method {
         HttpMethod::Post => "query", // Query type → POST; same word in GQL.
         _ => "query",
@@ -588,10 +696,12 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
         format!("({inner_args})")
     };
 
-    let query_str = format!(
-        "{op_word} {oid}{arg_decl} {{ {oid}{inner_args_block} }}",
-        oid = op.original_id,
-    );
+    let query_str = op.graphql_document.clone().unwrap_or_else(|| {
+        format!(
+            "{op_word} {oid}{arg_decl} {{ {oid}{inner_args_block} }}",
+            oid = op.original_id,
+        )
+    });
 
     writeln!(out, "        let query = {};", rust_str(&query_str)).unwrap();
     writeln!(
@@ -681,10 +791,12 @@ fn render_graphql_subscription_body(out: &mut String, op: &Operation) {
         format!("({inner_args})")
     };
 
-    let query_str = format!(
-        "subscription {oid}{arg_decl} {{ {oid}{inner_args_block} }}",
-        oid = op.original_id,
-    );
+    let query_str = op.graphql_document.clone().unwrap_or_else(|| {
+        format!(
+            "subscription {oid}{arg_decl} {{ {oid}{inner_args_block} }}",
+            oid = op.original_id,
+        )
+    });
 
     writeln!(out, "        use futures_util::{{SinkExt, StreamExt}};").unwrap();
     writeln!(out, "        let ws_url = self.base_url.replace(\"https://\", \"wss://\").replace(\"http://\", \"ws://\");").unwrap();

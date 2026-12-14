@@ -31,6 +31,8 @@ pub enum MockAction {
 struct State {
     pages: HashMap<String, String>,
     current_url: Option<String>,
+    /// `from -> to`: navigating to `from` lands on `to`, like an HTTP redirect.
+    redirects: HashMap<String, String>,
     actions: Vec<MockAction>,
     /// Selectors that should fail the *first* time they are queried (used to
     /// exercise the healing path in tests).
@@ -49,6 +51,7 @@ impl MockBackend {
             state: Mutex::new(State {
                 pages: HashMap::new(),
                 current_url: None,
+                redirects: HashMap::new(),
                 actions: Vec::new(),
                 one_shot_failures: Vec::new(),
             }),
@@ -59,6 +62,13 @@ impl MockBackend {
     pub fn register_page(&self, url: impl Into<String>, html: impl Into<String>) {
         let mut state = self.state.lock().unwrap();
         state.pages.insert(url.into(), html.into());
+    }
+
+    /// Make `navigate(from)` end on the registered page `to`, the way an
+    /// HTTP redirect would. `url()` then reports `to`.
+    pub fn register_redirect(&self, from: impl Into<String>, to: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.redirects.insert(from.into(), to.into());
     }
 
     /// Cause the next query for `selector` to fail (used to trigger healing).
@@ -127,13 +137,18 @@ impl BrowserBackend for MockBackend {
     async fn navigate(&self, url: &str) -> Result<()> {
         {
             let mut state = self.state.lock().unwrap();
-            if !state.pages.contains_key(url) {
+            let target = state
+                .redirects
+                .get(url)
+                .cloned()
+                .unwrap_or_else(|| url.to_string());
+            if !state.pages.contains_key(&target) {
                 return Err(BrowserError::Navigation {
                     url: url.to_string(),
                     message: "page not registered with MockBackend".into(),
                 });
             }
-            state.current_url = Some(url.to_string());
+            state.current_url = Some(target);
             state.actions.push(MockAction::Navigate(url.to_string()));
         }
         Ok(())

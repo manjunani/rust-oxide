@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP (Model Context Protocol) server for Rust Oxide. Exposes oxide-gen generated CLIs and oxide-browser-sh / oxide-k bus actions as callable tools over stdio JSON-RPC."
+description = "MCP (Model Context Protocol) server for Rust Oxide. Exposes oxide-gen generated CLIs and oxide-browser-sh / oxide-k bus actions as callable tools over stdio JSON-RPC, with optional Streamable HTTP, SSE and WebSocket transports."
 
 [lib]
 name = "oxide_mcp_server"
@@ -26,18 +26,29 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
+heck = { workspace = true }
 
 oxide-k = { path = "../oxide-k", version = "0.3.0" }
 axum = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+rustls = { version = "0.23", features = ["aws_lc_rs"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+hyper = { version = "1", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
 
 [features]
 sse = ["dep:axum", "dep:futures"]
 websocket = ["dep:tokio-tungstenite", "dep:futures"]
+# MCP Streamable HTTP transport (single endpoint, revisions 2025-03-26 and later).
+streamable-http = ["dep:axum", "dep:futures"]
+# TLS (rustls) for the network transports above.
+tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:hyper", "dep:hyper-util"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "io-util", "net"] }
 tempfile = "3.12"
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
+rcgen = { version = "0.13", features = ["pem"] }

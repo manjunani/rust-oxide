@@ -125,7 +125,10 @@ const BOILERPLATE_PHRASES: &[&str] = &[
 ///    tag is anything between `<` and the next `>` (incl. comments). A `<` only
 ///    opens a tag when the next character is an ASCII letter, `/`, `!` or `?`,
 ///    so a bare `<` in prose (`p95 < 400 ms`) is kept. A tag that is never
-///    closed by a `>` is kept as text.
+///    closed by a `>` is kept as text. `<name>` with a name that is not an
+///    HTML, SVG or MathML element (`<service-name>`, `<host>`, `<String>`)
+///    is kept as text unless it has an attribute (`=`), closes itself (`/>`)
+///    or its matching opening or closing tag is also in the input.
 /// 2. Decode the most common HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
 ///    `&apos;`, `&nbsp;`).
 /// 3. Remove a fixed list of boilerplate phrases, case-insensitively:
@@ -150,8 +153,10 @@ const BOILERPLATE_PHRASES: &[&str] = &[
 ///   of a plain-text document that merely mentions `<script>`.
 /// * Plain text that mentions both an opening and a closing tag ("put it
 ///   between `<script>` and `</script>`") loses the words in between.
-/// * Anything shaped like a tag is removed from plain text too: `<host>` in
-///   `ssh <user>@<host>`, or `<String>` in `Vec<String>`.
+/// * Plain text that uses an HTML element name as a placeholder (`<a>`,
+///   `<b>`, `<p>`, `<code>`, `<time>`) loses it, and so does an unknown name
+///   that appears both opened and closed (`<T>` … `</T>`). Other placeholders
+///   (`<host>` in `ssh <user>@<host>`, `<String>` in `Vec<String>`) are kept.
 /// * Boilerplate phrases are removed wherever they occur, so `retry(c)`
 ///   becomes `retry` and "our privacy policy changed" loses two words.
 /// * Line breaks and indentation are collapsed, including inside code blocks,
@@ -188,6 +193,13 @@ fn drop_non_content_elements(input: &str) -> String {
     // `lower` are valid in `input`.
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
+    // Cached forward searches keep the scan linear: without them, input
+    // such as `<!--<!--<!--…` or `<script <script …` with no closer would
+    // search to the end once per `<`.
+    let mut comment_end = NextMatch::new(&lower, "-->");
+    let mut script_close = NextMatch::new(&lower, "</script");
+    let mut style_close = NextMatch::new(&lower, "</style");
+    let mut next_gt = NextMatch::new(&lower, ">");
     let mut pos = 0;
     while pos < input.len() {
         let Some(found) = lower[pos..].find('<') else {
@@ -196,19 +208,21 @@ fn drop_non_content_elements(input: &str) -> String {
         let start = pos + found;
         let rest = &lower[start..];
         let end = if rest.starts_with("<!--") {
-            rest.find("-->").map(|i| start + i + 3)
+            comment_end.at_or_after(start).map(|i| i + 3)
         } else {
-            ["script", "style"].iter().find_map(|name| {
-                let after = rest.strip_prefix('<')?.strip_prefix(name)?;
-                // `<scripture>` and `<styles>` are not these elements.
-                if !after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
-                    return None;
-                }
-                let close = format!("</{name}");
-                let close_at = start + rest.find(&close)?;
-                let gt = lower[close_at..].find('>')?;
-                Some(close_at + gt + 1)
-            })
+            [("script", &mut script_close), ("style", &mut style_close)]
+                .into_iter()
+                .find_map(|(name, close)| {
+                    let after = rest.strip_prefix('<')?.strip_prefix(name)?;
+                    // `<scripture>` and `<styles>` are not these elements.
+                    if !after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    {
+                        return None;
+                    }
+                    let close_at = close.at_or_after(start)?;
+                    let gt = next_gt.at_or_after(close_at)?;
+                    Some(gt + 1)
+                })
         };
         match end {
             Some(end) => {
@@ -226,48 +240,233 @@ fn drop_non_content_elements(input: &str) -> String {
     out
 }
 
+/// HTML element names (current and obsolete) plus the common SVG and MathML
+/// ones. A `<name>` with one of these names is always treated as a tag.
+#[rustfmt::skip]
+const KNOWN_ELEMENTS: &[&str] = &[
+    // HTML
+    "a", "abbr", "acronym", "address", "applet", "area", "article", "aside", "audio", "b", "base",
+    "basefont", "bdi", "bdo", "bgsound", "big", "blink", "blockquote", "body", "br", "button",
+    "canvas", "caption", "center", "cite", "code", "col", "colgroup", "data", "datalist", "dd",
+    "del", "details", "dfn", "dialog", "dir", "div", "dl", "dt", "em", "embed", "fieldset",
+    "figcaption", "figure", "font", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4",
+    "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "img", "input", "ins",
+    "kbd", "label", "legend", "li", "link", "main", "map", "mark", "marquee", "menu", "meta",
+    "meter", "nav", "nobr", "noembed", "noframes", "noscript", "object", "ol", "optgroup",
+    "option", "output", "p", "param", "picture", "plaintext", "pre", "progress", "q", "rb", "rp",
+    "rt", "rtc", "ruby", "s", "samp", "script", "search", "section", "select", "slot", "small",
+    "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "table", "tbody",
+    "td", "template", "textarea", "tfoot", "th", "thead", "time", "title", "tr", "track", "tt",
+    "u", "ul", "var", "video", "wbr", "xmp",
+    // SVG
+    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text",
+    "tspan", "defs", "use", "symbol", "clippath", "lineargradient", "radialgradient", "stop",
+    "mask", "pattern", "filter", "image", "foreignobject", "desc", "marker",
+    // MathML
+    "math", "mi", "mn", "mo", "mrow", "msup", "msub", "mfrac", "msqrt", "mtext",
+];
+
+/// Remove tags from `input`.
+///
+/// A `<` starts a tag only when it is followed by an ASCII letter, `/`, `!`
+/// or `?` and a `>` follows later; a bare `<` in prose (`p95 < 400 ms`) is
+/// content. `<!…>` and `<?…>` are always tags. For `<name …>` and
+/// `</name>` the name decides: a known HTML, SVG or MathML element is a tag;
+/// any other name (`<service-name>`, `<host>`, `<String>`) is a tag only if
+/// it carries an attribute (`=`), closes itself (`/>`), or the input also
+/// holds the matching opening or closing tag. So placeholders in plain text
+/// stay, while custom elements in real HTML still go.
 fn strip_tags(input: &str) -> String {
+    // ASCII lower-casing keeps every byte offset.
+    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    // Text of the tag being skipped, kept so it can be restored if the tag
-    // never closes.
-    let mut pending = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            // Only treat `<` as the start of a tag when it is followed by
-            // something a tag can start with. A bare `<` in prose or a table
-            // (`p95 < 400 ms`) is content; treating it as a tag would drop
-            // everything up to the next `>`, however far away that is.
-            '<' if !in_tag => {
-                let starts_tag = chars.peek().is_some_and(|next| {
-                    next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')
-                });
-                if starts_tag {
-                    in_tag = true;
-                    pending.clear();
-                    pending.push(ch);
-                } else {
-                    out.push(ch);
-                }
-            }
-            '>' if in_tag => {
-                in_tag = false;
-                pending.clear();
-                // Treat the closing `>` as a soft boundary so adjacent words
-                // don't get glued together (e.g. `<b>foo</b>bar` → `foo bar`).
+    let names = TagNames::collect(&lower);
+    // Every search below is cached so the whole pass stays linear in the
+    // input, also for hostile input such as `<a<a<a…` with no `>`.
+    let mut next_gt = NextMatch::new(&lower, ">");
+    let mut next_eq = NextMatch::new(&lower, "=");
+    // For the current `>`: where the text before it ends once trailing
+    // whitespace is trimmed, and whether that last character is `/`.
+    let mut trimmed_end: Option<(usize, usize, bool)> = None;
+    let mut pos = 0;
+    while let Some(found) = input[pos..].find('<') {
+        let start = pos + found;
+        out.push_str(&input[pos..start]);
+        let rest = &lower[start + 1..];
+        let opens = rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        let gt = if opens {
+            next_gt.at_or_after(start + 1)
+        } else {
+            None
+        };
+        let tag = gt.is_some_and(|gt| {
+            let ends_with_slash = |attrs_at: usize| {
+                let (end, slash) = match trimmed_end {
+                    Some((g, end, slash)) if g == gt => (end, slash),
+                    _ => {
+                        let t = lower[..gt].trim_end();
+                        let v = (t.len(), t.ends_with('/'));
+                        trimmed_end = Some((gt, v.0, v.1));
+                        v
+                    }
+                };
+                slash && end > attrs_at
+            };
+            is_tag(
+                &lower[start + 1..gt],
+                start + 1,
+                &names,
+                |attrs_at| next_eq.at_or_after(attrs_at).is_some_and(|i| i < gt),
+                ends_with_slash,
+            )
+        });
+        match gt {
+            Some(gt) if tag => {
+                // Treat the tag as a soft boundary so adjacent words don't
+                // get glued together (e.g. `<b>foo</b>bar` → `foo bar`).
                 out.push(' ');
+                pos = gt + 1;
             }
-            _ if in_tag => pending.push(ch),
-            _ => out.push(ch),
+            _ => {
+                out.push('<');
+                pos = start + 1;
+            }
         }
     }
-    // A `<` that looked like a tag start but never met a `>` was not a tag.
-    // Keep its text instead of dropping the rest of the input.
-    if in_tag {
-        out.push_str(&pending);
-    }
+    out.push_str(&input[pos..]);
     out
+}
+
+/// A forward search for `needle` in `hay` that remembers its last answer.
+/// Asking again from a later offset reuses the answer while it is still
+/// ahead, so a series of calls with non-decreasing offsets scans `hay` at
+/// most once. Calls with a smaller offset are still correct, just not
+/// cached.
+struct NextMatch<'a> {
+    hay: &'a str,
+    needle: &'a str,
+    /// `(from, answer)`: the first match at or after `from`.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl<'a> NextMatch<'a> {
+    fn new(hay: &'a str, needle: &'a str) -> Self {
+        Self {
+            hay,
+            needle,
+            last: None,
+        }
+    }
+
+    /// Byte offset of the first match at or after `from`.
+    fn at_or_after(&mut self, from: usize) -> Option<usize> {
+        if let Some((last_from, answer)) = self.last {
+            if from >= last_from {
+                match answer {
+                    None => return None,
+                    Some(i) if i >= from => return Some(i),
+                    Some(_) => {}
+                }
+            }
+        }
+        let answer = self
+            .hay
+            .get(from..)
+            .and_then(|s| s.find(self.needle))
+            .map(|i| from + i);
+        self.last = Some((from, answer));
+        answer
+    }
+}
+
+/// The names of all opening (`<name`) and closing (`</name`) tags in the
+/// lower-cased input whose name is followed by `>`, `/` or whitespace,
+/// collected in one pass so the partner check in [`is_tag`] is a lookup.
+struct TagNames<'a> {
+    opening: std::collections::HashSet<&'a str>,
+    closing: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> TagNames<'a> {
+    fn collect(lower: &'a str) -> Self {
+        let mut names = Self {
+            opening: std::collections::HashSet::new(),
+            closing: std::collections::HashSet::new(),
+        };
+        let bytes = lower.as_bytes();
+        let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.');
+        let mut i = 0;
+        while let Some(found) = lower[i..].find('<') {
+            let lt = i + found;
+            let closing = bytes.get(lt + 1) == Some(&b'/');
+            let name_at = lt + 1 + usize::from(closing);
+            let mut end = name_at;
+            while end < bytes.len() && is_name(bytes[end]) {
+                end += 1;
+            }
+            let follows = lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c == '/' || c.is_ascii_whitespace());
+            if end > name_at && follows {
+                let set = if closing {
+                    &mut names.closing
+                } else {
+                    &mut names.opening
+                };
+                set.insert(&lower[name_at..end]);
+            }
+            i = end.max(lt + 1);
+        }
+        names
+    }
+}
+
+/// Whether the lower-cased text between `<` and `>` (`body`, which starts at
+/// byte `body_at` of the input) is a tag; see [`strip_tags`].
+/// `attrs_have_eq(at)` tells whether a `=` lies between byte `at` and the
+/// `>`; `attrs_end_with_slash(at)` whether the text from byte `at` to the
+/// `>`, with trailing whitespace trimmed, is non-empty and ends with `/`.
+fn is_tag(
+    body: &str,
+    body_at: usize,
+    names: &TagNames<'_>,
+    attrs_have_eq: impl FnOnce(usize) -> bool,
+    attrs_end_with_slash: impl FnOnce(usize) -> bool,
+) -> bool {
+    if body.starts_with(['!', '?']) {
+        return true;
+    }
+    let (closing, after_slash) = match body.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    let name_len = after_slash
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_' | '.')))
+        .unwrap_or(after_slash.len());
+    let (name, attrs) = after_slash.split_at(name_len);
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !(attrs.is_empty() || attrs.starts_with(|c: char| c.is_ascii_whitespace() || c == '/')) {
+        return false;
+    }
+    if KNOWN_ELEMENTS.contains(&name) {
+        return true;
+    }
+    let attrs_at = body_at + usize::from(closing) + name_len;
+    if attrs_have_eq(attrs_at) || attrs_end_with_slash(attrs_at) {
+        return true;
+    }
+    // An unknown name is a tag only when its partner is in the input too.
+    if closing {
+        names.opening.contains(name)
+    } else {
+        names.closing.contains(name)
+    }
 }
 
 fn decode_entities(input: &str) -> String {
@@ -594,6 +793,50 @@ mod tests {
         );
     }
 
+    /// Input built so that each `<` used to trigger a search to the end of
+    /// the input (no `>`, no closer, unknown names without a partner, a long
+    /// whitespace run before the only `>`). About 1 MB each; must finish in
+    /// well under a second even in a debug build.
+    #[test]
+    fn strip_metadata_is_linear_on_hostile_input() {
+        const MB: usize = 1 << 20;
+        let unique_names: String = (0..MB / 10).map(|i| format!("<n{i} ")).collect();
+        let cases: Vec<(&str, String)> = vec![
+            ("no >", "<a".repeat(MB / 2)),
+            ("unknown names, no >", "<x ".repeat(MB / 3)),
+            ("unclosed comments", "<!--".repeat(MB / 4)),
+            ("unclosed scripts", "<script ".repeat(MB / 8)),
+            ("unclosed styles", "<style>".repeat(MB / 7)),
+            (
+                "one far > after spaces",
+                format!("{}{}>", "<x ".repeat(MB / 6), " ".repeat(MB / 2)),
+            ),
+            ("unique names, one >", format!("{unique_names}>")),
+            (
+                "unique closed names",
+                (0..MB / 12).map(|i| format!("<m{i}>")).collect(),
+            ),
+            ("many =", format!("{}>", "<q a=".repeat(MB / 5))),
+        ];
+        for (what, input) in cases {
+            let t = std::time::Instant::now();
+            let _ = strip_metadata(&input);
+            let took = t.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{what}: {took:?} for {} bytes",
+                input.len()
+            );
+        }
+        // Same answers as before on the shapes the hostile cases use.
+        assert_eq!(strip_metadata("<a<a<a"), "<a<a<a");
+        assert_eq!(strip_metadata("<x <x  />"), "");
+        assert_eq!(strip_metadata("<x <y a=1>z"), "z");
+        assert_eq!(strip_metadata("<n1 <n2>t</n2>"), "<n1 t");
+        assert_eq!(strip_metadata("<!--<!-- x -->y"), "y");
+        assert_eq!(strip_metadata("<script <script>x</script>y"), "y");
+    }
+
     #[test]
     fn select_fields_keeps_only_listed_keys() {
         let input = r#"{"id":1,"name":"alice","secret":"hush","age":30}"#;
@@ -684,6 +927,28 @@ mod tests {
         // Real tags, closing tags, comments and doctypes still go.
         let html = "<!DOCTYPE html><p>a</p><!-- x --><?xml version=\"1.0\"?>b";
         assert_eq!(strip_metadata(html), "a b");
+    }
+
+    #[test]
+    fn strip_metadata_keeps_placeholders_that_are_not_tags() {
+        assert_eq!(
+            strip_metadata("kubectl rollout undo deployment/<service-name> -n payments"),
+            "kubectl rollout undo deployment/<service-name> -n payments"
+        );
+        assert_eq!(
+            strip_metadata("ssh <user>@<host> and Vec<String>"),
+            "ssh <user>@<host> and Vec<String>"
+        );
+        assert_eq!(strip_metadata("</not-opened> x"), "</not-opened> x");
+        // Custom elements in real HTML still go: closed, with attributes, or
+        // self-closing.
+        assert_eq!(
+            strip_metadata("<my-card>Hi</my-card> <x-icon name=\"a\"> <x-br/> end"),
+            "Hi end"
+        );
+        assert_eq!(strip_metadata("<SPAN>Up</SPAN>"), "Up");
+        // A known element name stays a tag even without a partner.
+        assert_eq!(strip_metadata("line<br>next"), "line next");
     }
 
     #[test]

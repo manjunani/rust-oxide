@@ -88,10 +88,15 @@ These are per kind; the numbers are from the specs above.
 
 **OpenAPI**
 
-- Request bodies that are not JSON (form, multipart, binary) are left out of
-  the generated method. This is every one of Stripe's 612 operations (Stripe
-  takes form-encoded bodies), 62 of Twilio's 197 and 2 of GitHub's 1,295. The
-  generated Stripe and Twilio methods can therefore not send a body.
+- Request bodies that are not JSON were left out of the generated method in
+  the runs above: every one of Stripe's 612 operations (Stripe takes
+  form-encoded bodies), 62 of Twilio's 197 and 2 of GitHub's 1,295. Since
+  2026-12-14 form bodies (`application/x-www-form-urlencoded`, nested values
+  as `a[b]` and `a[0]`) and `multipart/form-data` bodies are sent; only raw
+  binary and other media types are still left out. This was tested with
+  small fixtures against a mock server (`crates/oxide-gen/tests/generated_crates.rs`);
+  the Stripe and Twilio crates have not been regenerated and rechecked with
+  it yet, so the results in the table predate it.
 - `oneOf`, `anyOf`, `allOf` and inline (unnamed) object schemas become
   `serde_json::Value`. Counted as struct fields typed `serde_json::Value`:
   952 in Stripe, 604 in GitHub REST, 41 in Twilio.
@@ -103,7 +108,10 @@ These are per kind; the numbers are from the specs above.
   turned into text through `serde_json` (a list repeats the query key; in a
   header or path the items are joined with commas). The OpenAPI `style` and
   `explode` settings are not read.
-- Names that clash after conversion to Rust get a number: parameters
+- Names that clash after conversion to Rust get a number (since 2026-12-14
+  also component schemas such as `Pet` and `pet`, whose `$ref`s follow the
+  right one, CLI flags such as `type` and `type_`, and anything that would
+  take clap's `help`): parameters
   (`StartTime`, `StartTime<`, `StartTime>` in Twilio become `start_time`,
   `start_time_2`, `start_time_3`), struct fields (`+1` and `-1` in GitHub),
   operations, types and enum variants. A parameter named like a local
@@ -118,11 +126,19 @@ These are per kind; the numbers are from the specs above.
   which concrete type a value has is not represented.
 - Unions (49) and custom scalars (14) become `serde_json::Value` aliases.
 - Fields on a reference cycle (`User` → `Repository` → `User`) are boxed.
-- Directives, `schema` blocks and type extensions are ignored.
-- The generated query text asks for the top-level field only (no selection
-  set) and writes Rust type names where GraphQL type names belong. This is
-  an older limitation of the generator, it does not stop the crate from
-  compiling, and it was not changed here.
+- Directives and type extensions are ignored. A `schema` block is read for
+  the names of the root types (since 2026-12-14).
+- In the runs above the generated query text asked for the top-level field
+  only (no selection set) and wrote Rust type names where GraphQL type names
+  belong. Since 2026-12-14 each operation sends a full document: variables
+  with their schema types (`$id: ID!`, `$ids: [ID!]!`) and a default
+  selection set of scalar and enum fields, two object levels deep, skipping
+  fields with required arguments. The documents are checked against the
+  schema with `apollo-parser` in `crates/oxide-gen/tests/graphql_documents.rs`
+  and the generated client against a mock server; they have not been sent to
+  a live GraphQL server, and the GitHub GraphQL crate has not been
+  regenerated and rechecked with it yet. Object-typed fields are `Option` in
+  the generated structs, because a default selection can leave them out.
 
 **Protocol Buffers**
 

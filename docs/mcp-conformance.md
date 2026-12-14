@@ -15,8 +15,11 @@ Read on 2026-12-12 from <https://modelcontextprotocol.io/specification/>:
 | `2025-06-18` | final | key changes only |
 | `2025-03-26`, `2024-11-05` | final | not re-read; their rules are taken from the later change lists (batching exists only in `2025-03-26`; the HTTP+SSE transport belongs to `2024-11-05`) |
 
-Not read: the Streamable HTTP transport page, authorization, resources,
-prompts, sampling, elicitation, tasks, cancellation and progress pages.
+Read on 2026-12-14 (backlog items G-03 and S-27), revision `2025-11-25`:
+transports (stdio and Streamable HTTP), cancellation, progress.
+
+Not read: authorization, resources, prompts, sampling, elicitation and tasks
+pages, and the `2026-07-28` transport pages.
 
 The main finding: `2026-07-28` removed the `initialize` handshake. A request
 now carries its protocol version in `params._meta`, and servers must answer
@@ -31,6 +34,11 @@ now serves both on the same channel.
 - **Per-request revision** `2026-07-28`. A request whose `params._meta` has
   `io.modelcontextprotocol/protocolVersion` is served under it.
 - Tools only. Capabilities are `{"tools": {"listChanged": false}}`.
+- Transports: stdio (the binary), and, behind features, Streamable HTTP
+  (`streamable-http`), the old HTTP+SSE transport (`sse`) and WebSocket
+  (`websocket`), each optionally over TLS (`tls`).
+- `notifications/cancelled` and progress notifications for `tools/call`, on
+  stdio and Streamable HTTP.
 
 ## How it was checked
 
@@ -108,23 +116,69 @@ Status: **conforms** (already right), **fixed** (wrong before, changed here),
 |---|---|---|
 | One JSON message per line, no line breaks inside a message | conforms | 2, 3 |
 | Nothing but protocol messages on stdout; logs go to stderr | conforms | 1, 3 |
-| The server exits when stdin closes | conforms | 3 |
+| The server exits when stdin closes | conforms | 2, 3 |
+| A `notifications/cancelled` is read while a tool call runs. Before: lines were read one at a time, so a cancellation arrived only after the call ended. Requests are still answered one at a time, in order | fixed | 2 |
+
+### Cancellation and progress (2026-12-14)
+
+Checked with unit tests in `crates/oxide-mcp-server/src/server.rs`,
+`src/session.rs` and `src/transports.rs` (method 2).
+
+| Requirement | Status | Check |
+|---|---|---|
+| `notifications/cancelled` with `requestId` (string or integer) stops the running request; the tool call's future is dropped (a `CliTool` child is killed) | fixed (new) | 2 |
+| No response is sent for a cancelled request | fixed (new) | 2 |
+| Unknown or finished ids and malformed cancellations are ignored | fixed (new) | 2 |
+| A request cancelled while still queued (stdio: behind a running request; HTTP: before its POST is served) is skipped with no response. Before (fix after review, 2026-12-14): the cancellation found nothing running and was lost, and the request then ran. Up to 1024 such ids are remembered per session, oldest dropped first | fixed | 2 |
+| `initialize` cannot be cancelled (only `tools/call` is tracked) | conforms | 1 |
+| A `progressToken` (string or integer) in `params._meta` lets the tool send `notifications/progress` with `progressToken`, `progress`, optional `total` and `message` | fixed (new) | 2 |
+| `progress` increases with every notification (a report that does not is dropped) | fixed (new) | 2 |
+| No progress notification after the response (the context cannot outlive the call) | fixed (new) | 1, 2 |
+| Progress is reported only by tools that override `Tool::invoke_with`; `CliTool` and `BusTool` send none | gap | 1 |
+
+### Streamable HTTP transport (feature `streamable-http`, 2026-12-14)
+
+Checked with tests over real sockets in `crates/oxide-mcp-server/src/transports.rs`
+(method 2), including one over TLS.
+
+| Requirement | Status | Check |
+|---|---|---|
+| One endpoint (`/mcp`) for POST and GET | fixed (new) | 2 |
+| POST of notifications / responses only: 202, no body | fixed (new) | 2 |
+| POST of a request: `application/json` with the response, or `text/event-stream` (used when a request has a `progressToken`, or the client does not accept JSON); the stream carries progress notifications, then the response, then ends | fixed (new) | 2 |
+| GET: SSE stream or 405. The server has no server-initiated messages, so it answers 405 | conforms | 2 |
+| `Mcp-Session-Id` assigned on the `initialize` response (random UUID, visible ASCII) | fixed (new) | 2 |
+| Request without a session id (other than `initialize`): 400; unknown or ended session: 404 | fixed (new) | 2 |
+| DELETE with the session id ends the session (200); its running requests are cancelled | fixed (new) | 2 |
+| Sessions expire after an idle timeout (`TransportOptions::session_idle_timeout`, default 30 minutes; a session with a request running does not expire); an expired id gets 404. At the 1024-session cap an `initialize` ends the least recently used session with no request running, and gets 503 only when all are busy. Before (fix after review, 2026-12-14): sessions never expired, so 1024 `initialize` calls without DELETE locked every new client out with 503 | fixed | 2 |
+| `MCP-Protocol-Version`: an unsupported value gets 400 | fixed (new) | 2 |
+| `Origin` validated on every request, 403 when present and not allowed | conforms (shared with the other transports) | 2 |
+| Bind to localhost by default | conforms | 2 |
+| Disconnecting is not a cancellation (an SSE request keeps running) | conforms | 1 |
+| SSE event ids, a priming event, `retry`, resumption with `Last-Event-ID` | gap (SHOULD / MAY; not implemented) | 1 |
+| A missing `MCP-Protocol-Version` is not mapped to `2025-03-26`; the server answers the same whatever the revision | gap (the server keeps no per-session revision) | 1 |
+| Requests carrying the `2026-07-28` per-request revision are served without a session | own choice (that revision has no `initialize`; its transport pages were not read) | 2 |
+
+### Network transport hardening (S-27, 2026-12-14)
+
+| Requirement | Status | Check |
+|---|---|---|
+| DNS rebinding: the `Host` header must name the server (`localhost`, `127.0.0.1`, `[::1]`, the bind host or a name from `allow_host`); otherwise 403. Applies to Streamable HTTP, SSE and WebSocket. Before: not checked | fixed | 2 |
+| TLS (feature `tls`): all three transports accept TLS only when configured (`TransportOptions::tls`, `tls_pem_files`); TLS handshake limited to 10 s | fixed (new) | 2 |
 
 ## Known gaps
 
-- **Streamable HTTP transport: not implemented.** The `sse` feature is the
-  old HTTP+SSE transport of `2024-11-05`, deprecated since `2025-03-26`. The
-  `websocket` feature is not a transport the specification defines. Neither
-  was checked against a specification page in this pass, and neither sends or
-  checks the `MCP-Protocol-Version` header.
+- **Streamable HTTP: no resumption and no server stream.** See the table
+  above. The `sse` feature is the old HTTP+SSE transport of `2024-11-05`,
+  deprecated since `2025-03-26`; the `websocket` feature is not a transport
+  the specification defines. Neither checks `MCP-Protocol-Version`, and
+  neither has cancellation or progress (only stdio and Streamable HTTP do).
 - **Authorization (OAuth): not implemented.** The network transports have an
   optional static bearer token only.
 - **Resources, prompts, completion, logging, sampling, roots, elicitation,
   tasks: not implemented.** Their methods get `-32601`.
-- **Cancellation and progress: not implemented.** `notifications/cancelled`
-  is read and ignored. The stdio loop handles one line at a time, so a
-  cancellation (or any other request) is only read after the running tool
-  call ends. Tool calls end by their own timeout.
+- **Cancellation and progress** cover `tools/call` only, on stdio and
+  Streamable HTTP. A cancelled `CliTool` kills its direct child only.
 - **Tool list changes** are not announced (`listChanged` is false).
 - **Tool metadata**: no `title`, `outputSchema`, `annotations` or `icons`.
   Tool names are not checked against the naming advice (1 to 128 characters
@@ -150,4 +204,6 @@ Status: **conforms** (already right), **fixed** (wrong before, changed here),
   `2026-07-28` behaviour in particular was written from the specification
   text and checked only with the scripted sessions above.
 - The SSE and WebSocket transports were not driven in this pass beyond the
-  crate's existing tests.
+  crate's existing tests (plus the `Host` and TLS tests of 2026-12-14).
+- The Streamable HTTP transport was checked with the crate's own HTTP
+  client code only, not with an official client SDK or the inspector.

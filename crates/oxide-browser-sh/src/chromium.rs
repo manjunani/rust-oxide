@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::Page;
 use futures::StreamExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -32,16 +33,104 @@ pub struct ChromiumBackend {
 /// Counter that keeps profile folder names unique inside one process.
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Name prefix of the profile folders [`ChromiumBackend::launch`] makes in
+/// the temp directory; the pid and a counter follow.
+const PROFILE_PREFIX: &str = "oxide-browser-sh-";
+
+/// How long [`ChromiumBackend::close`] waits for a graceful exit.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a drop waits for the killed browser process to exit.
+const DROP_WAIT: Duration = Duration::from_secs(2);
+
+/// Remove a profile folder. Chrome helper processes (renderer, GPU,
+/// crash handler) can still write a file or two right after the main process
+/// exits, so retry a few times.
+fn remove_profile_dir(dir: &Path) {
+    for attempt in 0..10 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::debug!(error = %err, attempt, dir = %dir.display(), "profile folder not removed yet");
+            }
+        }
+        if !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::warn!(dir = %dir.display(), "browser profile folder could not be removed");
+}
+
+/// The pid in a profile folder name made by [`ChromiumBackend::launch`].
+fn profile_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(PROFILE_PREFIX)?;
+    let (pid, counter) = rest.split_once('-')?;
+    counter.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+/// Is a process with this pid running? Unknown platforms answer yes, so
+/// nothing is swept there.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: `kill` with signal 0 sends nothing; it only checks that the
+        // process exists and may be signalled.
+        let rc = unsafe { libc::kill(pid, 0) };
+        // EPERM: it exists but belongs to another user.
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Remove profile folders in `temp` left by processes that no longer run.
+/// Folders of this process and of live processes are kept.
+fn sweep_stale_profiles(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    let own = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(profile_pid) else {
+            continue;
+        };
+        if pid == own || process_alive(pid) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            tracing::debug!(dir = %entry.path().display(), "removing a stale browser profile folder");
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl ChromiumBackend {
     /// Launch a new headless Chromium with the default configuration.
     ///
     /// Each call gets its own fresh profile folder in the system temp
-    /// directory, removed again when the backend is dropped. Without it,
-    /// every launch shares one default profile, and a second browser that
-    /// starts while the first one runs aborts with a `SingletonLock` error.
+    /// directory, `oxide-browser-sh-<pid>-<n>`. Without it, every launch
+    /// shares one default profile, and a second browser that starts while the
+    /// first one runs aborts with a `SingletonLock` error.
+    ///
+    /// The folder is removed by [`close`](Self::close), or failing that when
+    /// the backend is dropped (the browser is killed and waited for first).
+    /// Folders left behind by a process that no longer runs (a crash, a test
+    /// binary that exited before cleanup) are swept here, on the next launch.
     pub async fn launch() -> Result<Self> {
-        let profile_dir = std::env::temp_dir().join(format!(
-            "oxide-browser-sh-{}-{}",
+        let temp = std::env::temp_dir();
+        sweep_stale_profiles(&temp);
+        let profile_dir = temp.join(format!(
+            "{PROFILE_PREFIX}{}-{}",
             std::process::id(),
             PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -54,6 +143,38 @@ impl ChromiumBackend {
         let mut backend = Self::with_config(config).await?;
         backend.profile_dir = Some(profile_dir);
         Ok(backend)
+    }
+
+    /// Close the browser and wait for it to exit, then remove the profile
+    /// folder made by [`launch`](Self::launch).
+    ///
+    /// Prefer this over dropping the backend: Chrome writes to its profile
+    /// until it exits, so the folder can only go once the process is gone.
+    /// A browser that does not exit within 5 s of the CDP `Browser.close`
+    /// call is killed.
+    pub async fn close(mut self) -> Result<()> {
+        {
+            let mut browser = self.browser.lock().await;
+            let closed = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                // `close` fails when the connection is already gone; waiting
+                // tells whether the process went with it.
+                let _ = browser.close().await;
+                browser.wait().await
+            })
+            .await;
+            if !matches!(closed, Ok(Ok(_))) {
+                if let Some(Err(err)) = browser.kill().await {
+                    tracing::debug!(error = %err, "could not kill the browser process");
+                }
+            }
+        }
+        if let Some(handle) = self.handler.lock().await.take() {
+            handle.abort();
+        }
+        if let Some(dir) = self.profile_dir.take() {
+            remove_profile_dir(&dir);
+        }
+        Ok(())
     }
 
     /// Launch a new headless Chromium with a custom configuration.
@@ -174,16 +295,31 @@ impl ChromiumBackend {
 }
 
 impl Drop for ChromiumBackend {
+    /// Fallback for a backend that was not [`close`](ChromiumBackend::close)d:
+    /// kill the browser, wait up to 2 s for it to exit, then remove the
+    /// profile folder. The wait blocks the current thread; call `close` in
+    /// async code to avoid that.
     fn drop(&mut self) {
         if let Ok(mut guard) = self.handler.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
             }
         }
-        if let Some(dir) = self.profile_dir.take() {
-            // Best effort: the browser process may still hold files open.
-            let _ = std::fs::remove_dir_all(dir);
+        let Some(dir) = self.profile_dir.take() else {
+            return;
+        };
+        if let Ok(mut browser) = self.browser.try_lock() {
+            if let Some(child) = browser.get_mut_child() {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.as_mut_inner().start_kill();
+                    let deadline = Instant::now() + DROP_WAIT;
+                    while !matches!(child.try_wait(), Ok(Some(_))) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
         }
+        remove_profile_dir(&dir);
     }
 }
 
@@ -542,6 +678,81 @@ mod tests {
         let _ = std::mem::size_of::<ChromiumBackend>();
         let sel = Selector::XPath("//button".into());
         assert!(matches!(sel, Selector::XPath(_)));
+    }
+
+    #[test]
+    fn reads_the_pid_from_profile_folder_names() {
+        assert_eq!(profile_pid("oxide-browser-sh-4242-0"), Some(4242));
+        assert_eq!(profile_pid("oxide-browser-sh-17-305"), Some(17));
+        for name in [
+            "oxide-browser-sh-",
+            "oxide-browser-sh-abc-1",
+            "oxide-browser-sh-12",
+            "oxide-browser-sh-12-x",
+            "other-12-1",
+        ] {
+            assert_eq!(profile_pid(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn sweeps_folders_of_dead_processes_only() {
+        let temp = std::env::temp_dir().join(format!(
+            "oxide-browser-sh-sweep-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        // A pid far above any real one is not running.
+        let dead = temp.join("oxide-browser-sh-2147483000-0");
+        let own = temp.join(format!("oxide-browser-sh-{}-0", std::process::id()));
+        let unrelated = temp.join("some-other-folder");
+        for dir in [&dead, &own, &unrelated] {
+            std::fs::create_dir_all(dir.join("Default")).unwrap();
+        }
+        sweep_stale_profiles(&temp);
+        #[cfg(unix)]
+        assert!(!dead.exists(), "a dead process's folder is swept");
+        assert!(own.exists(), "this process's folder is kept");
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// The profile folders this process made that still exist.
+    #[cfg(feature = "live-browser")]
+    fn own_profile_dirs() -> Vec<PathBuf> {
+        let own = std::process::id();
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(profile_pid)
+                    .is_some_and(|pid| pid == own)
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    #[cfg(feature = "live-browser")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a local Chromium / Chrome install"]
+    async fn profile_folder_is_removed_after_close_and_after_drop() {
+        let backend = ChromiumBackend::launch().await.expect("launch");
+        let dir = backend.profile_dir.clone().unwrap();
+        backend.navigate("about:blank").await.expect("navigate");
+        assert!(dir.exists());
+        backend.close().await.unwrap();
+        assert!(!dir.exists(), "close removes {}", dir.display());
+
+        let backend = ChromiumBackend::launch().await.expect("launch");
+        let dir = backend.profile_dir.clone().unwrap();
+        backend.navigate("about:blank").await.expect("navigate");
+        drop(backend);
+        assert!(!dir.exists(), "drop removes {}", dir.display());
+        // Other live tests may run at the same time; only these two folders
+        // are this test's.
+        assert!(!own_profile_dirs().contains(&dir));
     }
 
     #[cfg(feature = "live-browser")]

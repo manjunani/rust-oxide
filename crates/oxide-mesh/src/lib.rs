@@ -31,6 +31,10 @@
 
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
+// Items behind the `tls` feature are linked from the docs; without the
+// feature those links have no target. CI builds docs with all features,
+// where the links are checked.
+#![cfg_attr(not(feature = "tls"), allow(rustdoc::broken_intra_doc_links))]
 
 pub mod bus_bridge;
 pub mod crdt;
@@ -50,4 +54,4 @@ pub use kernel::MeshModule;
 pub use libp2p_mesh::Libp2pMesh;
 pub use local::{LocalMesh, MeshHandle, PeerHandle};
 pub use message::{PeerCapability, PeerId, PeerMessage};
-pub use tcp::TcpMesh;
+pub use tcp::{ConnectionLimits, TcpMesh};

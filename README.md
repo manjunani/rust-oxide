@@ -16,7 +16,7 @@ Crates and what each does today (`oxide-mesh` libp2p and `oxide-graph` Neo4j sup
 | 4 | `oxide-browser-sh` | Self-healing browser automation built on `chromiumoxide` |
 | 5 | `oxide-mirror` | Event-sourced local data mirror with conflict strategies and SQL query interface |
 | 6 | `oxide-llm-orchestrator` | LLM front-door — chat client, prompt templates, LLM-driven self-healing |
-| 6 | `oxide-mcp-server` | MCP (Model Context Protocol) stdio server exposing CLI + bus tools |
+| 6 | `oxide-mcp-server` | MCP (Model Context Protocol) server exposing CLI + bus tools over stdio, with optional Streamable HTTP, SSE and WebSocket transports |
 | 7 | `oxide-graph` | Semantic knowledge graph: in-memory typed nodes + labelled edges, pattern queries, BFS traversal, mirror-record ingestion |
 | 7 | `oxide-mesh` | Inter-agent communication: in-process `tokio::mpsc` fabric + JSON-line TCP transport, capability advertising, broadcast / direct / task messages |
 | 7 | `oxide-k::xai` | Append-only Explainable-AI decision log: actor, action, rationale, inputs, output, confidence, queryable by actor / recent |
@@ -117,7 +117,7 @@ Three cooperating subsystems plus a manifest loader:
 | Subsystem | File | Responsibility |
 |-----------|------|----------------|
 | Module orchestration | `module.rs` | `Module` and `WasmModule` traits, `ModuleManager` lifecycle |
-| Secure message bus | `bus.rs` | `tokio::sync::mpsc` fan-out, `Command`/`Event` envelopes |
+| Secure message bus | `bus.rs` | `tokio::sync::mpsc` channels; commands routed to their target module, events broadcast; capability tokens on the (default) guarded bus; `Command`/`Event` envelopes with correlation ids |
 | Global state registry | `registry.rs` | `sqlx` + SQLite (in-memory by default) for module metadata and config |
 | Manifest discovery | `manifest.rs` | `ModuleManifest` + `Kernel::register_module_from_manifest(path)` |
 
@@ -155,7 +155,7 @@ spec file ──► parser ──► ApiSpec (IR) ──► emitters ──► c
 | Format | Crate / approach | Notes |
 |--------|------------------|-------|
 | OpenAPI 3.x | [`openapiv3`] 2.x | JSON or YAML; handles primitives, refs, arrays, object schemas, path/query/body/header parameters |
-| GraphQL SDL | [`apollo-parser`] 0.8 | Walks the CST; emits structs for object/input types, enums for enum types, ops for `Query` / `Mutation` fields |
+| GraphQL SDL | [`apollo-parser`] 0.8 | Walks the CST; emits structs for object/input types, enums for enum types, ops for `Query` / `Mutation` / `Subscription` fields (or the roots a `schema` block names), each with a GraphQL document: schema-typed variables and a default selection set |
 | gRPC `.proto` | `protox` | compiled to a descriptor set; proto2 and proto3, imports (`--proto-include`), `oneof`, `map`, nested types, enums |
 
 All three normalize to a common `ApiSpec` IR (`crates/oxide-gen/src/ir.rs`).
@@ -167,7 +167,7 @@ All three normalize to a common `ApiSpec` IR (`crates/oxide-gen/src/ir.rs`).
 | `Cargo.toml` | Generated crate manifest, with `reqwest` for OpenAPI/GraphQL or `tonic` scaffolding for gRPC |
 | `src/lib.rs` | Type definitions + async `Client` struct with one method per operation |
 | `src/main.rs` | `clap`-derived CLI with one subcommand per operation; pretty-prints JSON output |
-| `SKILL.md` | YAML-frontmatter skill descriptor enumerating every command and its args |
+| `SKILL.md` | YAML-frontmatter skill descriptor enumerating every command and its args; spec text in it is marked as untrusted and neutralised |
 | `mcp.json` | MCP stdio server config exposing each subcommand as a callable tool |
 | `module.json` | Manifest consumed by `oxide-k`'s `Kernel::register_module_from_manifest` |
 
@@ -218,7 +218,7 @@ Provides headless-Chromium control with accessibility-tree-first targeting and a
 
 | Method | Payload | Action |
 |--------|---------|--------|
-| `navigate` | `{"url": "..."}` | Open the URL |
+| `navigate` | `{"url": "..."}` | Open the URL (`http`/`https`, public hosts only unless the session opts in) |
 | `click` | `{"selector": <Selector>}` | Click element (with healing) |
 | `input` | `{"selector": <Selector>, "text": "..."}` | Type into element |
 | `scroll` | `{"direction": "down", "amount": 240}` | Scroll the viewport |
@@ -300,7 +300,7 @@ Exposes generated `oxide-gen` CLIs and `oxide-k` bus actions to MCP-compatible a
 | Component | File | Responsibility |
 |-----------|------|----------------|
 | RPC | `rpc.rs` | JSON-RPC 2.0 envelope (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`, `RpcId`); standard + MCP-specific error codes |
-| Tools | `tool.rs` | `Tool` async trait + `ToolDescriptor`/`ToolInputSchema`; `CliTool` spawns a subprocess (flag-mapped or stdin-JSON, with timeout); `BusTool` sends `Command::Invoke` on a `MessageBus` and awaits the matching `<method>.{ok,err}` event; `ToolRegistry` keeps them in a name-keyed map |
+| Tools | `tool.rs` | `Tool` async trait + `ToolDescriptor`/`ToolInputSchema`; `CliTool` spawns a subprocess (flag-mapped or stdin-JSON, with timeout); `BusTool` sends `Command::Invoke` on a `MessageBus` and awaits the `<method>.{ok,err}` event that carries its correlation id (calls run concurrently); `ToolRegistry` keeps them in a name-keyed map |
 | Server | `server.rs` | `McpServer::handle_line` dispatches `initialize`, `tools/list`, `tools/call`, `ping`, and acknowledges MCP lifecycle notifications. `run_io` is the stdio loop (one JSON request per line) |
 | Binary | `main.rs` | Starts an empty-registry stdio server; designed to be embedded by other Rust Oxide processes that build their own registry |
 
@@ -366,20 +366,22 @@ Stated plainly so nobody builds on a guarantee that is not there.
 
 | Area | What the code does | What it does not do |
 |------|--------------------|---------------------|
-| Registry encryption (`oxide-k`, feature `encrypted`) | AES-256-GCM on **config values only**; the key is derived with Argon2id and a random salt per file; each value is bound to its config key name | No SQLCipher, no OS keyring; module metadata and the XAI log are stored in plain text; registries written by 0.3.x need a one-off `migrate_legacy_encryption()` |
-| Bus access control (`oxide-k`) | On a guarded bus (`MessageBus::guarded()`, `Kernel::in_memory_guarded()`) every publish needs a token issued by the `BusAuthority` and bound to its holder | The default bus (`MessageBus::new()`, `Kernel::in_memory()`) is still unguarded; delivery is broadcast, so every subscriber reads every message; the bundled modules are not yet wired for a guarded bus |
+| Registry encryption (`oxide-k`, feature `encrypted`) | AES-256-GCM on config values, module metadata (name, version, kind, state, description) and the XAI log (action, rationale, inputs, output); the key is derived with Argon2id and a random salt per file; each value is bound to its key name or row and column | No SQLCipher, no OS keyring; config key names, module ids, XAI actors, confidences and timestamps stay plain text; module and XAI rows written as plain text before 0.4 are refused until sealed with a one-off `migrate_plain_rows()`; registries written by 0.3.x need a one-off `migrate_legacy_encryption()` |
+| Bus access control (`oxide-k`) | The kernel's bus is guarded by default (`Kernel::in_memory()`, `Kernel::with_registry()`): every publish needs a token from the `BusAuthority`, bound to its holder; each module gets a bus scoped to its id that may only emit its own events; outside code gets a scoped bus from `Kernel::client_bus`. Module ids may not contain `:` or start with `@`, so capability names are unambiguous. A command reaches only its target module; replies carry the command's correlation id | Events (replies included) are still broadcast to every subscriber; a bare `MessageBus::new()` and `Kernel::in_memory_unguarded()` are unguarded; the checks hold against other code in the process only as far as Rust privacy does |
 | Generated CLIs and `CliTool` (`oxide-gen`, `oxide-mcp-server`) | Run as child processes with a timeout that kills the child, a cleared environment plus a small allowlist, capped output, and only schema-declared flags | No OS sandbox: a tool has the full file and network rights of the user that started the server |
-| MCP network transports (`oxide-mcp-server`, features `sse`, `websocket`) | Loopback bind by default, `Origin` check, optional bearer token | No TLS, no `Host` header check; put a reverse proxy in front for anything beyond localhost |
-| MCP protocol (`oxide-mcp-server`) | stdio server with version negotiation and tools; checked requirement by requirement in [`docs/mcp-conformance.md`](./docs/mcp-conformance.md) | No Streamable HTTP transport, OAuth, resources, prompts, cancellation or progress; not yet run against the official MCP inspector |
-| Compression (`oxide-compress`) | Measured before/after sizes in [`docs/compress-benchmarks.md`](./docs/compress-benchmarks.md) | Token counts are estimates, not a real tokenizer; `strip_metadata` removes angle-bracket placeholders such as `<service-name>` from plain text |
-| Mesh and bus bridge (`oxide-mesh`) | Optional mutual TLS; the bridge forwards only what a `BridgePolicy` allowlists; frame size cap; duplicate peer ids refused | Plain TCP is unauthenticated (trusted networks only); a peer id is not bound to the client certificate |
-| WASM executor (`oxide-k`, feature `wasmtime-runtime`) | Fuel budget per call and a memory cap; bad guest pointers return an error | Calls are synchronous; no WASI, no per-module capability list |
-| Browser automation (`oxide-browser-sh`) | `navigate` takes `http` and `https` only unless a scheme is opted in; page HTML is fenced as untrusted data in the healing prompt and the model reply is validated | Redirects and private-network hosts are not blocked; a healed CSS selector can still point at any element; iframe access is same-origin only |
+| MCP network transports (`oxide-mcp-server`, features `streamable-http`, `sse`, `websocket`, `tls`) | Loopback bind by default; `Host` header check against loopback names, the bind host and an allow-list (DNS rebinding); `Origin` check; optional bearer token; optional TLS (rustls, PEM files) | No OAuth and no client certificates by default; Streamable HTTP sessions are capped at 1024 and expire after 30 minutes idle (configurable; at the cap the least recently used idle session is ended); no SSE resumption |
+| MCP protocol (`oxide-mcp-server`) | stdio and Streamable HTTP with version negotiation and tools; `notifications/cancelled` stops a running tool call, `progressToken` requests get `notifications/progress`; checked requirement by requirement in [`docs/mcp-conformance.md`](./docs/mcp-conformance.md) | No OAuth, resources, prompts or server-to-client requests; not yet run against the official MCP inspector |
+| Compression (`oxide-compress`) | Measured before/after sizes in [`docs/compress-benchmarks.md`](./docs/compress-benchmarks.md) | Token counts are estimates, not a real tokenizer; in plain text, `strip_metadata` still removes a placeholder that is also an HTML element name (`<a>`, `<code>`) or that appears both opened and closed (`<T>` … `</T>`); other placeholders such as `<service-name>` are kept |
+| Mesh and bus bridge (`oxide-mesh`) | Optional mutual TLS, under which the `Hello` peer id must be a DNS or IP name of the client certificate, spelled exactly as in the certificate (ids are case-sensitive); handshake timeout (10 s), idle timeout (5 min) and a connection cap (256) by default; the bridge forwards only what a `BridgePolicy` allowlists and works on a guarded kernel through a scoped bus (relayed envelopes get the bridge's holder id as `source`); frame size cap; duplicate peer ids refused | Plain TCP and server-only TLS are unauthenticated (trusted networks only); the remote's own `source` is only logged, not kept on the envelope |
+| WASM executor (`oxide-k`, feature `wasmtime-runtime`) | Fuel budget per call and a memory cap; bad guest pointers return an error; async entry points (`call_json_async`, `call_i32_to_i32_async`) run the guest on Tokio's blocking pool | No WASI, no per-module capability list; dropping an async call does not stop a running guest (fuel does) |
+| Browser automation (`oxide-browser-sh`) | `navigate` takes `http` and `https` only unless a scheme is opted in, and refuses private, loopback, link-local and other non-public hosts (also by DNS and on the final URL after redirects) unless `with_private_hosts_allowed(true)`; LLM healing sends an accessibility-tree outline, not raw HTML, and a healed selector must match one element of the original target's role; password fields are never healed; `ChromiumBackend::close` (or drop) removes the profile folder | Intermediate redirect hops, sub-resources and DNS rebinding are not checked; the role check works on an HTML snapshot, not the live page; iframe access is same-origin only |
 | "Kernel" | Module lifecycle, message bus and state registry inside one process | Not an OS kernel: no scheduling, isolation or resource limits |
-| LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint, and a native Anthropic Messages API client (`AnthropicClient`) | The Anthropic client is tested against a mock server only, not the real API; a tool result cannot yet be sent back through `ChatMessage` |
+| LLM client | Any OpenAI-compatible `/v1/chat/completions` endpoint, and a native Anthropic Messages API client (`AnthropicClient`) | The Anthropic client is tested against a mock server only, not the real API; tool results are text only (no images, no `is_error`) |
 | gRPC input (`oxide-gen`) | `.proto` files compiled with `protox` (proto2 and proto3, imports, `oneof`, `map`, nested types, enums); the generated crate builds from an embedded descriptor, no `protoc` needed | A `oneof` becomes several `Option` fields ("exactly one" is not enforced); custom options such as `google.api.http`, extensions and default values are ignored |
-| Schemas (`oxide-gen`) | Primitives, refs, arrays, objects | `oneOf` / `anyOf` and deep refs fall back to `serde_json::Value` |
-| Real-world testing | Unit and integration tests; `oxide-gen` run on public specs (Petstore, Twilio, Stripe, GitHub REST and GraphQL, googleapis), see [`docs/real-specs.md`](./docs/real-specs.md) | Non-JSON request bodies are dropped (all Stripe operations use form bodies); the GitHub REST crate is too large to check on a laptop and is left to the weekly CI job; nothing is tested under load |
+| Schemas (`oxide-gen`) | Primitives, refs, arrays, objects; request bodies as JSON, `application/x-www-form-urlencoded` (nested values as `a[b]`, `a[0]`, the Stripe / `qs` form) or `multipart/form-data` (binary properties as file parts; the generated CLI reads a local file from `"@path"` only when `OXIDE_ALLOW_FILE_ARGS=1` is set, limited to `OXIDE_FILE_ARGS_DIR` when that is set); bool flags take `--x`, `--x=false` or `--x false`; names that clash after conversion get a number and keep their wire name | `oneOf` / `anyOf` and deep refs fall back to `serde_json::Value`; raw binary and XML bodies are left out; the OpenAPI `encoding`, `style` and `explode` settings are not read |
+| GraphQL input (`oxide-gen`) | Each operation sends a full document: variables with their schema types and a default selection set (scalar and enum fields, two object levels deep); documents are checked against the schema in tests, and the generated client against a mock server | Not run against a live GraphQL server; fields with required arguments and objects deeper than two levels are not selected, so object-typed fields are `Option` in the generated structs; no fragments, aliases or custom selections |
+| Generated `SKILL.md` (`oxide-gen`) | The frontmatter description is generated wording; spec text (titles, descriptions) is put on lines marked as untrusted, with HTML, control and invisible characters removed, Markdown escaped and length capped, and the file says that such text is data, not instructions | Wording cannot be made harmless: an agent can still be swayed by the sense of the text; crate and command names come from the spec (reduced to `[a-z0-9-]`); `mcp.json` tool descriptions are copied as they are |
+| Real-world testing | Unit and integration tests; `oxide-gen` run on public specs (Petstore, Twilio, Stripe, GitHub REST and GraphQL, googleapis), see [`docs/real-specs.md`](./docs/real-specs.md) | The GitHub REST crate is too large to check on a laptop and is left to the weekly CI job; the Stripe crate has not been regenerated and rechecked since form bodies were added; nothing is tested under load |
 | Releases | Tag-triggered publish to crates.io, gated on fmt, clippy and tests | Uses a long-lived crates.io token, not trusted publishing |
 
 ## Build & run

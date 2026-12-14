@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::bus::MessageBus;
+use crate::bus::{BusAuthority, MessageBus};
 use crate::error::{KernelError, Result};
 
 /// The lifecycle state of a module known to the [`ModuleManager`].
@@ -83,7 +83,13 @@ pub trait Module: Send + Sync + 'static {
     /// Initialize the module. Called once, before `start`.
     ///
     /// The `bus` is provided so the module can subscribe to events or publish
-    /// initial state. The default implementation is a no-op.
+    /// initial state. When the module is initialised through
+    /// [`ModuleManager::init`] the bus is scoped to the module's id: its
+    /// `subscribe()` gets the commands addressed to this module (plus pings
+    /// and every event), and on a guarded bus it may emit events as its own id
+    /// and nothing else. Replies to a command should echo the command's
+    /// `correlation_id` ([`MessageBus::emit_reply`]). The default
+    /// implementation is a no-op.
     async fn init(&mut self, _bus: MessageBus) -> Result<()> {
         Ok(())
     }
@@ -169,14 +175,32 @@ struct ModuleEntry {
 #[derive(Clone)]
 pub struct ModuleManager {
     bus: MessageBus,
+    /// Issues each module its scoped bus. `None` on managers built with
+    /// [`ModuleManager::new`].
+    authority: Option<Arc<BusAuthority>>,
     inner: Arc<RwLock<HashMap<String, ModuleEntry>>>,
 }
 
 impl ModuleManager {
-    /// Construct a new manager bound to the given message bus.
+    /// Construct a new manager bound to the given message bus, without a
+    /// [`BusAuthority`]. Modules get a bus clone scoped to their id (routed
+    /// view) but no tokens, so on a guarded bus they cannot publish; use
+    /// [`ModuleManager::with_authority`] for that.
     pub fn new(bus: MessageBus) -> Self {
         Self {
             bus,
+            authority: None,
+            inner: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Construct a manager that gives every module it initialises a bus from
+    /// [`BusAuthority::module_bus`] (allowed to emit events as its own id),
+    /// and revokes those tokens on [`unload`](Self::unload).
+    pub fn with_authority(authority: Arc<BusAuthority>) -> Self {
+        Self {
+            bus: authority.bus().clone(),
+            authority: Some(authority),
             inner: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -184,6 +208,8 @@ impl ModuleManager {
     /// Register a native Rust [`Module`] with the manager.
     ///
     /// The module is moved into the manager and held until it is unloaded.
+    /// Fails if the id is invalid (empty, contains `:` or starts with `@`;
+    /// see [`crate::bus::validate_module_id`]) or already registered.
     pub async fn register_native<M: Module>(&self, module: M) -> Result<()> {
         let metadata = module.metadata();
         self.insert(metadata.id.clone(), AnyModule::Native(Box::new(module)))
@@ -198,6 +224,7 @@ impl ModuleManager {
     }
 
     async fn insert(&self, id: String, module: AnyModule) -> Result<()> {
+        crate::bus::validate_module_id(&id)?;
         let mut map = self.inner.write().await;
         if map.contains_key(&id) {
             return Err(KernelError::DuplicateModule(id));
@@ -212,13 +239,22 @@ impl ModuleManager {
         Ok(())
     }
 
-    /// Drive a registered module's `init` hook.
+    /// Drive a registered module's `init` hook, handing it a bus scoped to
+    /// its id (see [`Module::init`]). Calling it again revokes the tokens of
+    /// the previous call before issuing new ones.
     pub async fn init(&self, id: &str) -> Result<()> {
         let mut map = self.inner.write().await;
         let entry = map
             .get_mut(id)
             .ok_or_else(|| KernelError::UnknownModule(id.to_string()))?;
-        entry.module.init(self.bus.clone()).await
+        let bus = match &self.authority {
+            Some(authority) => {
+                authority.revoke_holder(id).await;
+                authority.module_bus(id).await
+            }
+            None => self.bus.scoped_without_tokens(id),
+        };
+        entry.module.init(bus).await
     }
 
     /// Start a registered module.
@@ -283,6 +319,9 @@ impl ModuleManager {
         let mut map = self.inner.write().await;
         map.remove(id)
             .ok_or_else(|| KernelError::UnknownModule(id.to_string()))?;
+        if let Some(authority) = &self.authority {
+            authority.revoke_holder(id).await;
+        }
         Ok(())
     }
 
@@ -406,6 +445,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_module_ids_are_rejected() {
+        let mgr = ModuleManager::new(MessageBus::new());
+        for bad in ["a:b", "@ping", ""] {
+            let (m, _, _) = EchoModule::new(bad);
+            let err = mgr.register_native(m).await.unwrap_err();
+            assert!(matches!(err, KernelError::Module(_)), "{bad:?}: {err}");
+            assert_eq!(mgr.state(bad).await, None);
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_module_returns_error() {
         let mgr = ModuleManager::new(MessageBus::new());
         let err = mgr.start("missing").await.unwrap_err();
@@ -447,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_emits_module_started_event() {
-        let bus = MessageBus::new();
+        let bus = MessageBus::unguarded();
         let mut sub = bus.subscribe().await;
         let mgr = ModuleManager::new(bus);
 
@@ -462,5 +512,92 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    /// Module that answers `Ping` with `Pong` through the bus it was given.
+    struct PongModule {
+        id: String,
+        task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    #[async_trait]
+    impl Module for PongModule {
+        fn metadata(&self) -> ModuleMetadata {
+            ModuleMetadata {
+                id: self.id.clone(),
+                name: "Pong".into(),
+                version: "0.0.0".into(),
+                kind: ModuleKind::Native,
+                description: None,
+            }
+        }
+        async fn init(&mut self, bus: MessageBus) -> Result<()> {
+            let mut sub = bus.subscribe().await;
+            let id = self.id.clone();
+            self.task = Some(tokio::spawn(async move {
+                while let Some(env) = sub.receiver.recv().await {
+                    if let crate::bus::Message::Command(crate::bus::Command::Ping) = env.message {
+                        let _ = bus
+                            .emit_reply(
+                                id.clone(),
+                                env.correlation_id,
+                                crate::bus::Event::Pong { from: id.clone() },
+                            )
+                            .await;
+                    }
+                }
+            }));
+            Ok(())
+        }
+        async fn start(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn stop(&mut self) -> Result<()> {
+            if let Some(t) = self.task.take() {
+                t.abort();
+            }
+            Ok(())
+        }
+    }
+
+    /// S-20: a manager with an authority gives each module a token to reply
+    /// with, and revokes it on unload.
+    #[tokio::test]
+    async fn managed_module_replies_on_a_guarded_bus() {
+        use crate::bus::{Envelope, Event, Message};
+
+        let (bus, authority) = MessageBus::guarded();
+        let authority = Arc::new(authority);
+        let mgr = ModuleManager::with_authority(Arc::clone(&authority));
+        let mut events = bus.subscribe().await;
+
+        mgr.register_native(PongModule {
+            id: "pong".into(),
+            task: None,
+        })
+        .await
+        .unwrap();
+        mgr.init("pong").await.unwrap();
+
+        let cid = uuid::Uuid::new_v4();
+        authority
+            .publish(
+                Envelope::new("kernel", Message::Command(crate::bus::Command::Ping))
+                    .with_correlation_id(cid),
+            )
+            .await
+            .unwrap();
+        let env = tokio::time::timeout(std::time::Duration::from_secs(2), events.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.source, "pong");
+        assert_eq!(env.correlation_id, Some(cid));
+        assert!(matches!(env.message, Message::Event(Event::Pong { .. })));
+
+        mgr.unload("pong").await.unwrap();
+        // Its token is gone: an equivalent scoped bus would be the only way
+        // to publish as `pong`, and revoke_holder found nothing left.
+        assert_eq!(authority.revoke_holder("pong").await, 0);
     }
 }

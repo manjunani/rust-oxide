@@ -9,7 +9,7 @@
 //! * A `clap` CLI that exposes every operation as a subcommand.
 //! * A `SKILL.md` file with YAML frontmatter for Claude Code.
 //! * An `mcp.json` file describing the CLI as MCP-callable tools.
-//! * A `module.json` manifest that the [`oxide_k`] kernel can discover and
+//! * A `module.json` manifest that the `oxide_k` kernel can discover and
 //!   register as a module.
 //!
 //! The crate exposes three layers:

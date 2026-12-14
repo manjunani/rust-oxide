@@ -10,9 +10,16 @@
 //! mutation (rationale edits, severity changes) is intentionally not
 //! supported — XAI must remain truthful.
 //!
-//! The log is **not encrypted**, also when the registry was opened with
-//! `StateRegistry::open_encrypted` (that encrypts config values only). Keep
-//! secrets out of `rationale`, `inputs` and `output`.
+//! ## Encryption at rest
+//!
+//! When the registry was opened with `StateRegistry::open_encrypted`
+//! (feature `encrypted`), the `action`, `rationale`, `inputs` and `output`
+//! columns are stored as AES-256-GCM ciphertext under the registry key, each
+//! bound to its decision id and column name. The `id`, `timestamp`, `actor`
+//! and `confidence` columns stay plain text because [`DecisionLog::by_actor`]
+//! and [`DecisionLog::recent`] filter and order on them in SQL. Rows written
+//! before 0.4 (plain text) are refused on an encrypted registry until
+//! `StateRegistry::migrate_plain_rows` seals them.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -117,18 +124,32 @@ impl<'a> DecisionLog<'a> {
 
     /// Append a decision. Returns the assigned id (mirrors `decision.id`).
     pub async fn log(&self, decision: &Decision) -> Result<Uuid> {
-        let inputs_json = serde_json::to_string(&decision.inputs)?;
-        let output_json = serde_json::to_string(&decision.output)?;
+        let id = decision.id.to_string();
+        let reg = self.registry;
+        let action = reg.seal("xai", &id, "action", decision.action.clone())?;
+        let rationale = reg.seal("xai", &id, "rationale", decision.rationale.clone())?;
+        let inputs_json = reg.seal(
+            "xai",
+            &id,
+            "inputs",
+            serde_json::to_string(&decision.inputs)?,
+        )?;
+        let output_json = reg.seal(
+            "xai",
+            &id,
+            "output",
+            serde_json::to_string(&decision.output)?,
+        )?;
         sqlx::query(
             r#"INSERT INTO xai_decisions
                 (id, timestamp, actor, action, rationale, inputs, output, confidence)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
         )
-        .bind(decision.id.to_string())
+        .bind(&id)
         .bind(decision.timestamp.to_rfc3339())
         .bind(&decision.actor)
-        .bind(&decision.action)
-        .bind(&decision.rationale)
+        .bind(action)
+        .bind(rationale)
         .bind(inputs_json)
         .bind(output_json)
         .bind(decision.confidence as f64)
@@ -146,7 +167,9 @@ impl<'a> DecisionLog<'a> {
         .bind(limit)
         .fetch_all(self.registry.pool())
         .await?;
-        rows.iter().map(row_to_decision).collect()
+        rows.iter()
+            .map(|r| row_to_decision(self.registry, r))
+            .collect()
     }
 
     /// Return all decisions made by `actor` (newest first).
@@ -158,7 +181,9 @@ impl<'a> DecisionLog<'a> {
         .bind(actor)
         .fetch_all(self.registry.pool())
         .await?;
-        rows.iter().map(row_to_decision).collect()
+        rows.iter()
+            .map(|r| row_to_decision(self.registry, r))
+            .collect()
     }
 
     /// Total decisions logged.
@@ -170,22 +195,28 @@ impl<'a> DecisionLog<'a> {
     }
 }
 
-fn row_to_decision(row: &sqlx::sqlite::SqliteRow) -> Result<Decision> {
+fn row_to_decision(registry: &StateRegistry, row: &sqlx::sqlite::SqliteRow) -> Result<Decision> {
     let id: String = row.try_get("id")?;
+    let column = |name: &str| -> Result<String> {
+        let stored: String = row.try_get(name)?;
+        registry.unseal("xai", &id, name, stored)
+    };
     let ts: String = row.try_get("timestamp")?;
     let timestamp = DateTime::parse_from_rfc3339(&ts)
         .map_err(|e| KernelError::Other(anyhow::anyhow!("bad timestamp: {e}")))?
         .with_timezone(&Utc);
-    let inputs_str: String = row.try_get("inputs")?;
-    let output_str: String = row.try_get("output")?;
+    let inputs_str = column("inputs")?;
+    let output_str = column("output")?;
+    let action = column("action")?;
+    let rationale = column("rationale")?;
     let confidence: f64 = row.try_get("confidence")?;
     Ok(Decision {
         id: Uuid::parse_str(&id)
             .map_err(|e| KernelError::Other(anyhow::anyhow!("bad uuid: {e}")))?,
         timestamp,
         actor: row.try_get("actor")?,
-        action: row.try_get("action")?,
-        rationale: row.try_get("rationale")?,
+        action,
+        rationale,
         inputs: serde_json::from_str(&inputs_str)?,
         output: serde_json::from_str(&output_str)?,
         confidence: confidence as f32,

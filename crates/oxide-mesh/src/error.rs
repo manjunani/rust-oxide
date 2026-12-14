@@ -28,6 +28,17 @@ pub enum MeshError {
         limit: usize,
     },
 
+    /// The `Hello` peer id is not a name in the client's TLS certificate;
+    /// the connection is dropped.
+    #[error("peer id `{0}` does not match the client certificate")]
+    PeerIdMismatch(String),
+
+    /// A connection did not finish its handshake, or stayed silent, for
+    /// longer than allowed; the connection is dropped. Holds the phase
+    /// (`"handshake"` or `"idle"`).
+    #[error("connection timed out during {0}")]
+    Timeout(&'static str),
+
     /// Wrapped kernel error.
     #[error("kernel error: {0}")]
     Kernel(#[from] oxide_k::KernelError),

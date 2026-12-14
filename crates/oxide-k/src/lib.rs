@@ -14,16 +14,24 @@
 //!   `tokio::sync::mpsc` with strongly-typed [`Command`](bus::Command) and
 //!   [`Event`](bus::Event) messages, plus an [`Envelope`](bus::Envelope) that
 //!   carries provenance metadata. Capability checks are on for every publish
-//!   on a [`MessageBus::guarded`](bus::MessageBus::guarded) bus and off on
-//!   the default [`MessageBus::new`](bus::MessageBus::new) /
-//!   [`Kernel::in_memory`](kernel::Kernel::in_memory) bus.
+//!   on a [`MessageBus::guarded`](bus::MessageBus::guarded) bus, which is
+//!   what [`Kernel::in_memory`](kernel::Kernel::in_memory) builds, and off on
+//!   a bare [`MessageBus::new`](bus::MessageBus::new) bus. Commands are
+//!   routed to their target module; events are broadcast.
 //! * [`registry`] – Global state registry. A `sqlx`-backed SQLite store (in-memory
 //!   by default for development) for module metadata and configuration values.
 //!
-//! These are tied together by the [`Kernel`](kernel::Kernel) façade, which exposes
+//! These are tied together by the [`Kernel`] façade, which exposes
 //! a single entry point for kernel initialization and orchestration.
 
 #![deny(rust_2018_idioms)]
+// Items behind the `encrypted` and `wasmtime-runtime` features are linked
+// from the docs; without those features the links have no target. CI also
+// builds the docs with the features on, where the links are checked.
+#![cfg_attr(
+    not(all(feature = "encrypted", feature = "wasmtime-runtime")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 #![warn(missing_docs)]
 
 pub mod bus;

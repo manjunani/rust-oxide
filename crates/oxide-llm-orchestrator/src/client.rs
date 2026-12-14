@@ -23,34 +23,76 @@ pub enum ChatRole {
 }
 
 /// A single chat message.
+///
+/// Tool use takes two extra fields, both optional so older JSON (with only
+/// `role` and `content`) still deserializes:
+///
+/// * an [`Assistant`](ChatRole::Assistant) message that asked for tools
+///   carries them in [`tool_calls`](Self::tool_calls), copied from
+///   [`ChatResponse::tool_calls`] (build it with
+///   [`ChatMessage::assistant_with_tool_calls`]);
+/// * the result goes back as a [`Tool`](ChatRole::Tool) message whose
+///   [`tool_call_id`](Self::tool_call_id) is the [`ToolCall::id`] it answers
+///   (build it with [`ChatMessage::tool_result`]).
+///
+/// [`OpenAiClient`] sends these as `tool_calls` on the assistant message and
+/// a `role: "tool"` message with `tool_call_id`;
+/// [`AnthropicClient`](crate::anthropic::AnthropicClient) sends them as
+/// `tool_use` and `tool_result` content blocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// Role of the speaker.
     pub role: ChatRole,
-    /// Message body.
+    /// Message body. May be empty for an assistant message that only calls
+    /// tools.
     pub content: String,
+    /// Tool calls an assistant message made. Empty for every other message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For a [`ChatRole::Tool`] message: the [`ToolCall::id`] this result
+    /// answers. A tool message without it is sent as plain user text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
+    fn plain(role: ChatRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
     /// Convenience: build a `system` message.
     pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::System,
-            content: content.into(),
-        }
+        Self::plain(ChatRole::System, content)
     }
     /// Convenience: build a `user` message.
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::User,
-            content: content.into(),
-        }
+        Self::plain(ChatRole::User, content)
     }
     /// Convenience: build an `assistant` message.
     pub fn assistant(content: impl Into<String>) -> Self {
+        Self::plain(ChatRole::Assistant, content)
+    }
+    /// Build the `assistant` turn that asked for `tool_calls` (usually
+    /// [`ChatResponse::content`] and [`ChatResponse::tool_calls`]), to put
+    /// back in the conversation before the tool results.
+    pub fn assistant_with_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
         Self {
-            role: ChatRole::Assistant,
-            content: content.into(),
+            tool_calls,
+            ..Self::plain(ChatRole::Assistant, content)
+        }
+    }
+    /// Build the result of the tool call with id `tool_call_id`.
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            tool_call_id: Some(tool_call_id.into()),
+            ..Self::plain(ChatRole::Tool, content)
         }
     }
 }
@@ -309,7 +351,7 @@ impl LlmClient for OpenAiClient {
         };
         let mut builder = self.http.post(&url).json(&serde_json::json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": openai_messages(&request.messages),
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "response_format": request.response_format.map(|f| match f {
@@ -427,7 +469,7 @@ impl OpenAiClient {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut body = serde_json::json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": openai_messages(&request.messages),
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "stream": true,
@@ -499,6 +541,46 @@ impl OpenAiClient {
         });
         Ok(Box::pin(stream))
     }
+}
+
+/// `messages[]` in the OpenAI chat-completions shape: assistant tool calls as
+/// `tool_calls: [{id, type: "function", function: {name, arguments}}]` (with
+/// `content: null` when there is no text), tool results as
+/// `{role: "tool", tool_call_id, content}`. A tool message without an id is
+/// sent as a `user` message, since the API rejects a `tool` message that
+/// answers no call.
+fn openai_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| match m.role {
+            ChatRole::Assistant if !m.tool_calls.is_empty() => serde_json::json!({
+                "role": "assistant",
+                "content": if m.content.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(m.content.clone())
+                },
+                "tool_calls": m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| serde_json::json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": tc.arguments},
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+            ChatRole::Tool => match &m.tool_call_id {
+                Some(id) => serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": m.content,
+                }),
+                None => serde_json::json!({"role": "user", "content": m.content}),
+            },
+            role => serde_json::json!({"role": role, "content": m.content}),
+        })
+        .collect()
 }
 
 /// Read the `usage` object of a streaming chunk, if it has one.
@@ -653,6 +735,124 @@ mod tests {
         let delta = serde_json::json!({"choices": [{"delta": {"content": "hi"}}], "usage": null});
         assert!(super::usage_from_chunk(&delta).is_none());
         assert!(super::usage_from_chunk(&serde_json::json!({"choices": []})).is_none());
+    }
+
+    /// Local HTTP server that answers one request with `reply` (JSON) and
+    /// returns the JSON body it received.
+    async fn serve_json_once(
+        reply: serde_json::Value,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&received[..head_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            while received.len() < head_end + length {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&chunk[..n]);
+            }
+            let body = reply.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.ok();
+            serde_json::from_slice(&received[head_end..head_end + length]).unwrap()
+        });
+        (base_url, server)
+    }
+
+    #[tokio::test]
+    async fn openai_tool_result_round_trip() {
+        use serde_json::json;
+        // Turn 1: the model asks for a tool.
+        let (base_url, server) = serve_json_once(json!({
+            "model": "m",
+            "choices": [{"message": {"content": null, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"location\":\"Paris\"}"}
+            }]}}]
+        }))
+        .await;
+        let client = OpenAiClient::new(base_url, None, "m").unwrap();
+        let mut request = ChatRequest::simple("m", "Weather in Paris?");
+        let first = client.complete(request.clone()).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(first.tool_calls[0].id, "call_1");
+
+        // Turn 2: send the call and its result back.
+        request
+            .messages
+            .push(ChatMessage::assistant_with_tool_calls(
+                first.content.clone(),
+                first.tool_calls.clone(),
+            ));
+        request
+            .messages
+            .push(ChatMessage::tool_result("call_1", "18 C and sunny"));
+        let (base_url, server) = serve_json_once(json!({
+            "model": "m",
+            "choices": [{"message": {"content": "18 C, sunny."}}]
+        }))
+        .await;
+        let client = OpenAiClient::new(base_url, None, "m").unwrap();
+        let second = client.complete(request).await.unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(second.content, "18 C, sunny.");
+        assert_eq!(
+            seen["messages"],
+            json!([
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"location\":\"Paris\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "18 C and sunny"},
+            ])
+        );
+    }
+
+    #[test]
+    fn chat_message_json_stays_backward_compatible() {
+        // Old JSON without the tool fields still parses, and plain messages
+        // serialize without them.
+        let old: ChatMessage =
+            serde_json::from_str(r#"{"role": "user", "content": "hi"}"#).unwrap();
+        assert!(old.tool_calls.is_empty() && old.tool_call_id.is_none());
+        assert_eq!(
+            serde_json::to_value(ChatMessage::user("hi")).unwrap(),
+            serde_json::json!({"role": "user", "content": "hi"})
+        );
+        let result = ChatMessage::tool_result("call_1", "ok");
+        let back: ChatMessage =
+            serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
+        assert_eq!(back.role, ChatRole::Tool);
+        assert_eq!(back.tool_call_id.as_deref(), Some("call_1"));
+        // A tool message without an id goes out as user text.
+        let mut unlinked = ChatMessage::tool_result("x", "ok");
+        unlinked.tool_call_id = None;
+        assert_eq!(
+            super::openai_messages(&[unlinked]),
+            vec![serde_json::json!({"role": "user", "content": "ok"})]
+        );
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod rust_cli;
 pub mod rust_lib;
-mod safe;
+pub(crate) mod safe;
 pub mod skill;
 
 use std::fs;
@@ -358,7 +358,7 @@ async fn test_graphql_subscription_smoke() {{
 
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.title, "Hello World");
-    assert_eq!(first.author.name, "Alice");
+    assert_eq!(first.author.as_ref().unwrap().name, "Alice");
 
     assert!(stream.next().await.is_none());
 

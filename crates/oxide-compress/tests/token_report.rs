@@ -14,13 +14,7 @@ use report::Kind;
 /// `docs/compress-benchmarks.md`. The test fails if an entry is missing
 /// (a new loss) and also if an entry is stale (a loss that no longer happens),
 /// so this list cannot quietly hide anything.
-const KNOWN_LOSSES: &[(&str, &str)] = &[
-    // `<service-name>` looks like a tag, so `strip_metadata` removes it.
-    (
-        "runbook.md",
-        "kubectl rollout undo deployment/<service-name> -n payments",
-    ),
-];
+const KNOWN_LOSSES: &[(&str, &str)] = &[];
 
 #[test]
 fn html_samples_do_not_grow() {

@@ -7,21 +7,21 @@
 //!
 //! The crate is organised around four cooperating pieces:
 //!
-//! * [`event`] — the durable, append-only [`Delta`](event::Delta) log shape
+//! * [`event`] — the durable, append-only [`Delta`] log shape
 //!   that every sync source emits. Each delta carries an explicit
-//!   [`Provenance`](event::Provenance) (source id + confidence) so callers can
+//!   [`Provenance`] (source id + confidence) so callers can
 //!   reason about who wrote what.
-//! * [`source`] — the [`SyncSource`](source::SyncSource) trait that
+//! * [`source`] — the [`SyncSource`] trait that
 //!   `oxide-gen` generated clients implement. A source knows how to pull a
 //!   batch of deltas starting from a cursor and to advance the cursor when
 //!   the batch has been applied.
-//! * [`store`] — [`MirrorStore`](store::MirrorStore) owns the SQLite pool,
+//! * [`store`] — [`MirrorStore`] owns the SQLite pool,
 //!   the schema migrations, the event log, the materialised
-//!   [`MirroredRecord`](event::MirroredRecord) table, and the per-source
+//!   [`MirroredRecord`] table, and the per-source
 //!   cursor table. Exposes [`MirrorStore::query`] for read-only SQL.
-//! * [`sync`] — [`Syncer`](sync::Syncer) ties the previous two together,
+//! * [`sync`] — [`Syncer`] ties the previous two together,
 //!   pulling deltas from a `SyncSource`, applying them through a
-//!   [`ConflictStrategy`](conflict::ConflictStrategy), and persisting the
+//!   [`ConflictStrategy`], and persisting the
 //!   new cursor.
 //!
 //! [`kernel::MirrorModule`] wires everything into the `oxide-k` kernel so

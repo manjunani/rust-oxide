@@ -9,8 +9,9 @@
 //!   type expressions, the crate name, the version) is valid for that role.
 //! * [`rust_str`], [`toml_str`], [`yaml_str`] quote a value as a string
 //!   literal of the target language.
-//! * [`comment_inline`], [`doc_lines`], [`md_inline`], [`md_code`] make text
-//!   safe inside comments and Markdown.
+//! * [`comment_inline`], [`doc_lines`], [`md_code`] make text safe inside
+//!   comments and Markdown code spans; `skill::untrusted` neutralises spec
+//!   text shown to agents in `SKILL.md`.
 //! * [`rust_format_literal`] escapes text that sits inside a `format!`
 //!   template.
 
@@ -148,11 +149,6 @@ pub(crate) fn doc_lines(text: &str) -> Vec<String> {
                 .replace("~~~", "---")
         })
         .collect()
-}
-
-/// Single-line Markdown text (headings, list items).
-pub(crate) fn md_inline(s: &str) -> String {
-    comment_inline(s)
 }
 
 /// Text for the inside of a Markdown or rustdoc `code span`.
@@ -413,7 +409,7 @@ const BUILTIN_TYPES: &[&str] = &[
 
 /// Names a spec type must not take: the generated `lib.rs` / `main.rs`
 /// define or import them, or they would shadow the Rust prelude.
-const RESERVED_TYPE_NAMES: &[&str] = &[
+pub(crate) const RESERVED_TYPE_NAMES: &[&str] = &[
     "Client",
     "Serialize",
     "Deserialize",
@@ -606,14 +602,70 @@ fn normalize(spec: &mut ApiSpec) {
     for op in &mut spec.operations {
         op.id = unique_name(&op.id, "_", &mut taken_ids);
         let mut taken: HashSet<String> = RESERVED_LOCALS.iter().map(|s| s.to_string()).collect();
+        // The CLI flag (`--pet-id`) must be unique too: `r#type` and `type_`
+        // are different identifiers but both become `--type`, and `--help`
+        // belongs to clap.
+        let mut taken_flags: HashSet<String> = HashSet::from(["help".to_string()]);
         for p in &mut op.params {
-            p.name = unique_name(&p.name, "_", &mut taken);
+            let base = p.name.clone();
+            let mut name = base.clone();
+            let mut n = 2usize;
+            while taken.contains(&name) || taken_flags.contains(&cli_flag(&name)) {
+                name = format!("{}_{n}", base.trim_start_matches("r#"));
+                n += 1;
+            }
+            taken.insert(name.clone());
+            taken_flags.insert(cli_flag(&name));
+            p.name = name;
             // A path segment is always present.
             if p.location == ParamLocation::Path {
                 p.required = true;
             }
         }
     }
+}
+
+/// The long flag `clap` derives from a field name (`pet_id` → `pet-id`,
+/// `r#type` and `type_` → `type`).
+pub(crate) fn cli_flag(field: &str) -> String {
+    use heck::ToKebabCase;
+    field.trim_start_matches("r#").to_kebab_case()
+}
+
+/// One CLI subcommand per operation, in order: the `Command` variant name
+/// and the subcommand name `clap` derives from it. Two operation ids can
+/// give the same variant or subcommand name; later ones get a number.
+/// `help` is taken by `clap`.
+pub(crate) fn cli_subcommands(spec: &ApiSpec) -> Vec<(String, String)> {
+    use heck::{ToKebabCase, ToPascalCase};
+    let mut taken_variants = std::collections::HashSet::new();
+    let mut taken_names = std::collections::HashSet::from(["help".to_string()]);
+    spec.operations
+        .iter()
+        .map(|op| {
+            let pascal = op.original_id.to_pascal_case();
+            let pascal = if pascal.is_empty() {
+                "Op".to_string()
+            } else if pascal.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("T{pascal}")
+            } else {
+                pascal
+            };
+            let base = plain_ident(&pascal);
+            let mut variant = base.clone();
+            let mut n = 2usize;
+            while taken_variants.contains(&variant)
+                || taken_names.contains(&variant.to_kebab_case())
+            {
+                variant = format!("{base}{n}");
+                n += 1;
+            }
+            taken_variants.insert(variant.clone());
+            let name = variant.to_kebab_case();
+            taken_names.insert(name.clone());
+            (variant, name)
+        })
+        .collect()
 }
 
 /// Names of the types a type expression mentions.
