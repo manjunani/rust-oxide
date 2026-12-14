@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+  <head><title>Nested iframes fixture</title></head>
+  <body>
+    <h1>Outer page</h1>
+    <iframe
+      name="outer"
+      srcdoc="<h2>Outer frame</h2><iframe name='inner' srcdoc='<button id=&quot;inner-btn&quot;>Inner button</button>'></iframe>"
+    ></iframe>
+  </body>
+</html>

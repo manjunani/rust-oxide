@@ -25,9 +25,7 @@ pub fn render(spec: &ApiSpec) -> String {
         }
     }
     if needs_tonic {
-        deps.push_str(
-            "# gRPC scaffold — wire up `tonic` + `prost` once you compile the .proto file.\n",
-        );
+        deps.push_str("# gRPC: `build.rs` generates the `prost` types and `tonic` clients.\n");
         deps.push_str("tonic = \"0.12\"\n");
         deps.push_str("prost = \"0.13\"\n");
         deps.push_str("tokio-stream = { version = \"0.1\", features = [\"net\"] }\n");
@@ -39,10 +37,13 @@ pub fn render(spec: &ApiSpec) -> String {
     } else {
         ""
     };
-    let build_deps = if needs_tonic {
-        "\n[build-dependencies]\ntonic-build = \"0.12\"\n"
-    } else {
-        ""
+    let build_deps = match (needs_tonic, spec.proto.is_some()) {
+        // The build script decodes `proto/descriptor.bin` itself.
+        (true, true) => {
+            "\n[build-dependencies]\ntonic-build = \"0.12\"\nprost = \"0.13\"\nprost-types = \"0.13\"\n"
+        }
+        (true, false) => "\n[build-dependencies]\ntonic-build = \"0.12\"\n",
+        (false, _) => "",
     };
 
     format!(

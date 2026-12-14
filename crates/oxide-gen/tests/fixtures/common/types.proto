@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package demo.common;
+
+// Shared by `shapes.proto` through an import.
+message Money {
+  string currency = 1;
+  int64 units = 2;
+}
+
+enum Region {
+  REGION_UNSPECIFIED = 0;
+  REGION_EU = 1;
+  REGION_US = 2;
+}

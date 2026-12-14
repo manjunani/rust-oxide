@@ -10,8 +10,8 @@
 //! * [`PnCounter`] — positive/negative counter. Each peer tracks its own
 //!   increments and decrements; the value is `sum(p) - sum(n)`.
 //!
-//! All three are `Serialize`/`Deserialize` so they ride [`PeerMessage`]
-//! payloads naturally.
+//! All three are `Serialize`/`Deserialize` so they ride
+//! [`PeerMessage`](crate::message::PeerMessage) payloads naturally.
 
 use std::collections::{BTreeSet, HashMap};
 

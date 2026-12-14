@@ -31,6 +31,7 @@
 //!
 //! The guard is built around the [`LlmClient`] trait, so it composes with the
 //! [`OpenAiClient`](crate::client::OpenAiClient), the
+//! [`AnthropicClient`](crate::anthropic::AnthropicClient), the
 //! [`MockLlmClient`](crate::client::MockLlmClient), or any future
 //! implementation without churn.
 
@@ -92,6 +93,32 @@ impl Pricing {
             },
         );
         self
+    }
+
+    /// Add Anthropic's list prices for the current Claude models, in USD per
+    /// million tokens, as published at
+    /// `https://platform.claude.com/docs/en/about-claude/pricing` on
+    /// 2026-12-12. Prices change: check that page, and override any entry
+    /// with [`Self::with_model`].
+    ///
+    /// | model | input | output |
+    /// |---|---|---|
+    /// | `claude-fable-5-2` | 8.00 | 40.00 |
+    /// | `claude-opus-5-5` | 4.00 | 20.00 |
+    /// | `claude-sonnet-5-5` | 2.00 | 10.00 |
+    /// | `claude-haiku-5-5` | 0.50 | 2.50 |
+    ///
+    /// `claude-haiku-5-5` costs 0.10 / 0.50 for prompts up to 100,000 tokens
+    /// and 0.50 / 2.50 above that. One rate per model fits here, so the
+    /// table holds the higher one and the guard counts high for short
+    /// prompts. Batch, fast-mode, data-residency and cloud-platform prices
+    /// differ and are not covered.
+    #[must_use]
+    pub fn with_claude_models(self) -> Self {
+        self.with_model("claude-fable-5-2", 8.0, 40.0)
+            .with_model("claude-opus-5-5", 4.0, 20.0)
+            .with_model("claude-sonnet-5-5", 2.0, 10.0)
+            .with_model("claude-haiku-5-5", 0.5, 2.5)
     }
 
     /// Cost of `usage`, priced at `model`'s rate or else at `fallback_model`'s.

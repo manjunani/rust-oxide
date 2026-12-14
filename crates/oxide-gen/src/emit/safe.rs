@@ -14,7 +14,7 @@
 //! * [`rust_format_literal`] escapes text that sits inside a `format!`
 //!   template.
 
-use crate::ir::{ApiSpec, Field, Operation, Param, TypeDef};
+use crate::ir::{ApiKind, ApiSpec, Field, Operation, Param, ParamLocation, ProtoBundle, TypeDef};
 
 /// Version used when the spec's version is not valid semver.
 pub(crate) const DEFAULT_VERSION: &str = "0.1.0";
@@ -207,8 +207,9 @@ pub(crate) fn plain_ident(s: &str) -> String {
 }
 
 /// Accept only plain Rust type expressions: a `::`-separated path of
-/// identifiers with optional single generic argument, nested to any depth
-/// (`Vec<Option<foo::Bar>>`). Anything else becomes `serde_json::Value`.
+/// identifiers with optional generic arguments, nested to any depth
+/// (`Vec<Option<foo::Bar>>`, `std::collections::HashMap<String, Vec<u8>>`).
+/// Anything else becomes `serde_json::Value`.
 pub(crate) fn rust_type(s: &str) -> String {
     if is_plain_type(s) {
         s.to_string()
@@ -218,7 +219,7 @@ pub(crate) fn rust_type(s: &str) -> String {
 }
 
 fn is_plain_type(s: &str) -> bool {
-    let (path, arg) = match s.find('<') {
+    let (path, args) = match s.find('<') {
         Some(open) => {
             let Some(inner) = s[open + 1..].strip_suffix('>') else {
                 return false;
@@ -234,7 +235,54 @@ fn is_plain_type(s: &str) -> bool {
             && seg != "_"
             && !is_rust_keyword(seg)
     });
-    path_ok && arg.is_none_or(is_plain_type)
+    path_ok
+        && args.is_none_or(|args| {
+            split_generic_args(args).is_some_and(|a| a.iter().all(|arg| is_plain_type(arg)))
+        })
+}
+
+/// Split `A, B<C, D>` at the commas that are not inside `<>`. Arguments are
+/// separated by `, ` exactly; `None` when the brackets do not balance.
+fn split_generic_args(s: &str) -> Option<Vec<&str>> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                args.push(&s[start..i]);
+                start = i + 1 + usize::from(s[i + 1..].starts_with(' '));
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    args.push(s.get(start..)?);
+    Some(args)
+}
+
+/// A `::`-separated module path as `prost-build` writes it: plain
+/// identifiers, raw identifiers (`r#type`) and `self_`-style escapes.
+pub(crate) fn is_module_path(s: &str) -> bool {
+    s.split("::").all(|seg| {
+        let (raw, body) = match seg.strip_prefix("r#") {
+            Some(body) => (true, body),
+            None => (false, seg),
+        };
+        !body.is_empty()
+            && body != "_"
+            && !body.starts_with(|c: char| c.is_numeric())
+            && body.chars().all(|c| c == '_' || c.is_alphanumeric())
+            && if raw {
+                is_rust_keyword(body) && !NON_RAW_KEYWORDS.contains(&body)
+            } else {
+                !is_rust_keyword(body)
+            }
+    })
 }
 
 /// Make `s` usable both as a Cargo package name (after `_` → `-`) and as a
@@ -348,7 +396,471 @@ pub(crate) fn harden(spec: &ApiSpec) -> ApiSpec {
     for op in &mut spec.operations {
         harden_operation(op);
     }
+    spec.proto = spec.proto.take().and_then(harden_proto_bundle);
+    normalize(&mut spec);
     spec
+}
+
+// ---------------------------------------------------------------------------
+// Making the IR compile
+// ---------------------------------------------------------------------------
+
+/// Single-segment type names the generated code may use without defining.
+const BUILTIN_TYPES: &[&str] = &[
+    "String", "bool", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32",
+    "f64", "usize", "isize", "Vec", "Option", "Box",
+];
+
+/// Names a spec type must not take: the generated `lib.rs` / `main.rs`
+/// define or import them, or they would shadow the Rust prelude.
+const RESERVED_TYPE_NAMES: &[&str] = &[
+    "Client",
+    "Serialize",
+    "Deserialize",
+    "Cli",
+    "Command",
+    "Parser",
+    "Subcommand",
+    "Option",
+    "Vec",
+    "String",
+    "Box",
+    "Result",
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+];
+
+/// Local variables of the generated method bodies. A parameter with one of
+/// these names would be shadowed before it is used.
+const RESERVED_LOCALS: &[&str] = &[
+    "url",
+    "req",
+    "response",
+    "parsed",
+    "query",
+    "vars",
+    "envelope",
+    "data",
+    "client",
+    "msg",
+    "ws_url",
+    "ws_stream",
+    "write",
+    "read",
+    "init_msg",
+    "payload",
+    "sub_msg",
+    "sub_text",
+    "stream",
+    "req_stream",
+    "result",
+    "cli",
+];
+
+/// Rewrite the single-segment type names in a type expression. `f` gets the
+/// name and whether generic arguments follow it (`Vec<…>`), and returns the
+/// replacement, or `None` to keep the name. Paths (`serde_json::Value`) are
+/// left alone.
+fn map_type_names(expr: &str, f: &mut dyn FnMut(&str, bool) -> Option<String>) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut token = String::new();
+    let mut flush = |token: &mut String, out: &mut String, generic: bool| {
+        if !token.is_empty() {
+            match (!token.contains("::")).then(|| f(token, generic)).flatten() {
+                Some(replacement) => out.push_str(&replacement),
+                None => out.push_str(token),
+            }
+            token.clear();
+        }
+    };
+    for c in expr.chars() {
+        if c == '_' || c == ':' || c.is_alphanumeric() {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out, c == '<');
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out, false);
+    out
+}
+
+fn for_each_type_expr(spec: &mut ApiSpec, f: &mut dyn FnMut(&mut String)) {
+    for td in &mut spec.types {
+        match td {
+            TypeDef::Struct { fields, .. } => fields.iter_mut().for_each(|x| f(&mut x.rust_type)),
+            TypeDef::Alias { target, .. } => f(target),
+            TypeDef::Enum { .. } => {}
+        }
+    }
+    for op in &mut spec.operations {
+        f(&mut op.return_type);
+        op.params.iter_mut().for_each(|p| f(&mut p.rust_type));
+    }
+}
+
+/// First name of `base`, `base_2`, `base_3`, … (or `base2`, … without
+/// `sep`) that `taken` does not hold yet; the result is added to `taken`.
+fn unique_name(base: &str, sep: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let mut name = base.to_string();
+    let mut n = 2usize;
+    while !taken.insert(name.clone()) {
+        name = format!("{}{sep}{n}", base.trim_start_matches("r#"));
+        n += 1;
+    }
+    name
+}
+
+/// Fix what would stop the generated crate from compiling even though every
+/// single name and type expression is valid: duplicate names, names that
+/// clash with the generated code, references to types that do not exist,
+/// alias cycles and structs that contain themselves by value.
+///
+/// Running it twice gives the same result as running it once.
+fn normalize(spec: &mut ApiSpec) {
+    use std::collections::{HashMap, HashSet};
+
+    // gRPC types are re-exports of what `prost-build` generates, so only
+    // the checks on operations apply to them.
+    if spec.kind != ApiKind::Grpc {
+        // 1. Type names: unique and not reserved. References follow the
+        //    first type that had the old name.
+        let mut taken: HashSet<String> =
+            RESERVED_TYPE_NAMES.iter().map(|s| s.to_string()).collect();
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        for td in &mut spec.types {
+            let name = match td {
+                TypeDef::Struct { name, .. }
+                | TypeDef::Enum { name, .. }
+                | TypeDef::Alias { name, .. } => name,
+            };
+            let fixed = unique_name(name, "", &mut taken);
+            if fixed != *name {
+                renamed.entry(name.clone()).or_insert_with(|| fixed.clone());
+                *name = fixed;
+            } else {
+                // A later duplicate must not capture references to this one.
+                renamed.insert(name.clone(), name.clone());
+            }
+        }
+        renamed.retain(|old, new| old != new);
+
+        // 2. References: follow renames; unknown types become JSON values.
+        let defined: HashSet<String> = spec.types.iter().map(|t| t.name().to_string()).collect();
+        for_each_type_expr(spec, &mut |expr| {
+            *expr = map_type_names(expr, &mut |name, generic| {
+                // `Option<…>`, `Vec<…>` and `Box<…>` are always the std
+                // types; the bare word is a spec type of that name, if
+                // there is one. Other built-in names are never spec types.
+                let std_type = BUILTIN_TYPES.contains(&name)
+                    && (generic || !matches!(name, "Option" | "Vec" | "Box"));
+                if std_type {
+                    None
+                } else if let Some(new) = renamed.get(name) {
+                    Some(new.clone())
+                } else if BUILTIN_TYPES.contains(&name) || defined.contains(name) {
+                    None
+                } else {
+                    Some(FALLBACK_TYPE.to_string())
+                }
+            });
+        });
+
+        break_alias_cycles(spec);
+        box_recursive_fields(spec);
+    }
+
+    // 3. Names inside one scope are unique.
+    for td in &mut spec.types {
+        match td {
+            TypeDef::Struct { fields, .. } => {
+                let mut taken = HashSet::new();
+                for f in fields {
+                    let fixed = unique_name(&f.name, "_", &mut taken);
+                    if fixed != f.name {
+                        if f.serde_rename.is_none() {
+                            f.serde_rename = Some(f.name.trim_start_matches("r#").to_string());
+                        }
+                        f.name = fixed;
+                    }
+                }
+            }
+            TypeDef::Enum { variants, .. } => {
+                let mut taken = HashSet::new();
+                for v in variants {
+                    let fixed = unique_name(&v.name, "", &mut taken);
+                    if fixed != v.name {
+                        if v.serde_rename.is_none() {
+                            v.serde_rename = Some(v.name.clone());
+                        }
+                        v.name = fixed;
+                    }
+                }
+            }
+            TypeDef::Alias { .. } => {}
+        }
+    }
+    let mut taken_ids = HashSet::new();
+    for op in &mut spec.operations {
+        op.id = unique_name(&op.id, "_", &mut taken_ids);
+        let mut taken: HashSet<String> = RESERVED_LOCALS.iter().map(|s| s.to_string()).collect();
+        for p in &mut op.params {
+            p.name = unique_name(&p.name, "_", &mut taken);
+            // A path segment is always present.
+            if p.location == ParamLocation::Path {
+                p.required = true;
+            }
+        }
+    }
+}
+
+/// Names of the types a type expression mentions.
+fn type_names_in(expr: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    map_type_names(expr, &mut |name, _| {
+        names.push(name.to_string());
+        None
+    });
+    names
+}
+
+/// `type A = B; type B = A;` (or `type A = A;`) does not compile. Such an
+/// alias becomes a JSON value.
+fn break_alias_cycles(spec: &mut ApiSpec) {
+    use std::collections::{HashMap, HashSet};
+    let mut targets: HashMap<String, String> = spec
+        .types
+        .iter()
+        .filter_map(|t| match t {
+            TypeDef::Alias { name, target } => Some((name.clone(), target.clone())),
+            _ => None,
+        })
+        .collect();
+    for td in &mut spec.types {
+        let TypeDef::Alias { name, target } = td else {
+            continue;
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack = type_names_in(target);
+        let mut cyclic = false;
+        while let Some(next) = stack.pop() {
+            if next == *name {
+                cyclic = true;
+                break;
+            }
+            if let Some(t) = targets.get(&next) {
+                if seen.insert(next) {
+                    stack.extend(type_names_in(t));
+                }
+            }
+        }
+        if cyclic {
+            *target = FALLBACK_TYPE.to_string();
+            targets.insert(name.clone(), target.clone());
+        }
+    }
+}
+
+/// The type a field holds by value (not behind `Vec`, `Box` or a map), with
+/// `Option` layers removed.
+fn by_value_name(expr: &str) -> Option<&str> {
+    let mut inner = expr;
+    while let Some(rest) = inner
+        .strip_prefix("Option<")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        inner = rest;
+    }
+    (!inner.is_empty() && inner.chars().all(|c| c == '_' || c.is_alphanumeric())).then_some(inner)
+}
+
+/// A struct that contains itself by value (directly, through other structs
+/// or through aliases) has infinite size. Every field on such a cycle is
+/// boxed: `T` → `Box<T>`, `Option<T>` → `Option<Box<T>>`.
+fn box_recursive_fields(spec: &mut ApiSpec) {
+    use std::collections::HashMap;
+    let index: HashMap<String, usize> = spec
+        .types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name().to_string(), i))
+        .collect();
+    // Struct a field holds by value, looking through aliases.
+    let resolve = |expr: &str| -> Option<usize> {
+        let mut name = by_value_name(expr)?;
+        for _ in 0..=spec.types.len() {
+            let idx = *index.get(name)?;
+            match &spec.types[idx] {
+                TypeDef::Struct { .. } => return Some(idx),
+                TypeDef::Alias { target, .. } => name = by_value_name(target)?,
+                TypeDef::Enum { .. } => return None,
+            }
+        }
+        None
+    };
+    let edges: Vec<Vec<(usize, usize)>> = spec
+        .types
+        .iter()
+        .map(|t| match t {
+            TypeDef::Struct { fields, .. } => fields
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, f)| resolve(&f.rust_type).map(|to| (fi, to)))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+
+    // Tarjan's strongly connected components, without recursion.
+    let n = spec.types.len();
+    let mut component = vec![usize::MAX; n];
+    let mut order = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next_order = 0usize;
+    let mut next_component = 0usize;
+    for root in 0..n {
+        if order[root] != usize::MAX {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        while let Some(&(v, edge)) = work.last() {
+            if edge == 0 {
+                order[v] = next_order;
+                low[v] = next_order;
+                next_order += 1;
+                stack.push(v);
+                on_stack[v] = true;
+            }
+            if let Some(&(_, w)) = edges[v].get(edge) {
+                work.last_mut().expect("non-empty").1 += 1;
+                if order[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(order[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == order[v] {
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        component[w] = next_component;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    next_component += 1;
+                }
+            }
+        }
+    }
+
+    for (from, list) in edges.iter().enumerate() {
+        for &(field_idx, to) in list {
+            if component[from] != component[to] {
+                continue;
+            }
+            let TypeDef::Struct { fields, .. } = &mut spec.types[from] else {
+                continue;
+            };
+            let ty = &mut fields[field_idx].rust_type;
+            *ty = match ty.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+                Some(inner) => format!("Option<Box<{inner}>>"),
+                None => format!("Box<{ty}>"),
+            };
+        }
+    }
+}
+
+/// Keep a [`ProtoBundle`] only if everything in it is safe to hand to
+/// `prost-build` and to write as Rust paths. A bundle that is dropped makes
+/// the emitters fall back to the `protoc`-based layout.
+fn harden_proto_bundle(mut bundle: ProtoBundle) -> Option<ProtoBundle> {
+    if let Some(module) = &bundle.package_module {
+        if !module.is_empty() && !is_module_path(module) {
+            return None;
+        }
+    }
+    bundle.descriptor_set = clean_descriptor_set(&bundle.descriptor_set)?;
+    bundle
+        .type_paths
+        .retain(|t| plain_ident(&t.name) == t.name && is_module_path(&t.path));
+    Some(bundle)
+}
+
+fn is_proto_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Dotted protobuf name, with an optional leading dot.
+fn is_proto_path(s: &str) -> bool {
+    s.strip_prefix('.')
+        .unwrap_or(s)
+        .split('.')
+        .all(is_proto_ident)
+}
+
+/// Decode a descriptor set, check that every name in it is a protobuf
+/// identifier (`prost-build` turns them into Rust identifiers without
+/// further checks), drop comments, and encode it again.
+fn clean_descriptor_set(bytes: &[u8]) -> Option<Vec<u8>> {
+    use prost::Message as _;
+    use prost_types::field_descriptor_proto::Type;
+    use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto};
+
+    fn field_ok(f: &FieldDescriptorProto) -> bool {
+        let default_ok = match (f.default_value.as_deref(), f.r#type()) {
+            (None, _) | (Some(_), Type::String | Type::Bytes) => true,
+            (Some(d), _) => d
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.')),
+        };
+        is_proto_ident(f.name())
+            && f.type_name.as_deref().is_none_or(is_proto_path)
+            && f.extendee.as_deref().is_none_or(is_proto_path)
+            && default_ok
+    }
+    fn enum_ok(e: &EnumDescriptorProto) -> bool {
+        is_proto_ident(e.name()) && e.value.iter().all(|v| is_proto_ident(v.name()))
+    }
+    fn message_ok(m: &DescriptorProto) -> bool {
+        is_proto_ident(m.name())
+            && m.field.iter().all(field_ok)
+            && m.extension.iter().all(field_ok)
+            && m.oneof_decl.iter().all(|o| is_proto_ident(o.name()))
+            && m.enum_type.iter().all(enum_ok)
+            && m.nested_type.iter().all(message_ok)
+    }
+
+    let mut fds = prost_types::FileDescriptorSet::decode(bytes).ok()?;
+    for file in &mut fds.file {
+        file.source_code_info = None;
+        let ok = (file.package().is_empty() || is_proto_path(file.package()))
+            && !file.package().starts_with('.')
+            && file.message_type.iter().all(message_ok)
+            && file.enum_type.iter().all(enum_ok)
+            && file.extension.iter().all(field_ok)
+            && file.service.iter().all(|s| {
+                is_proto_ident(s.name())
+                    && s.method.iter().all(|m| {
+                        is_proto_ident(m.name())
+                            && is_proto_path(m.input_type())
+                            && is_proto_path(m.output_type())
+                    })
+            });
+        if !ok {
+            return None;
+        }
+    }
+    Some(fds.encode_to_vec())
 }
 
 fn harden_field(f: &mut Field) {
@@ -440,6 +952,9 @@ mod tests {
             "Vec<Option<Pet>>",
             "serde_json::Value",
             "Option<serde_json::Value>",
+            "std::collections::HashMap<String, Vec<u8>>",
+            "std::collections::HashMap<String, std::collections::HashMap<i32, Pet>>",
+            "Vec<std::collections::HashMap<String, Pet>>",
         ] {
             assert_eq!(rust_type(ok), ok);
         }
@@ -452,6 +967,12 @@ mod tests {
             "a b",
             "Vec<u8>>",
             "[u8; 4]",
+            "HashMap<String, >",
+            "HashMap<, String>",
+            "HashMap<String,  Pet>",
+            "HashMap<String, Pet>, evil",
+            "HashMap<A, b: B>",
+            "HashMap<A>>, <B>",
         ] {
             assert_eq!(rust_type(bad), FALLBACK_TYPE, "{bad}");
         }

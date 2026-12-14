@@ -12,10 +12,10 @@ The focus now is depth, not new features: make what exists true, safe and proven
 | H-02 | Close the Dependabot PRs made obsolete by the 2026-12-12 dependency bump; review the remaining major bumps (axum, scraper, chromiumoxide, thiserror, rand, rcgen, tokio-tungstenite) | S |
 | H-05 | wasmtime is pinned to 48.0.x because 51 needs rustc 1.97; move up when the toolchain allows | S |
 | H-06 | crates.io trusted publishing instead of the long-lived `CRATES_IO_TOKEN` | S |
-| H-07 | `tests/frame_and_spa.rs` in `oxide-browser-sh` does not compile with `--features live-browser` (calls `launch_headless` and `.frame`, which do not exist) | S |
-| H-08 | `cargo doc` with `-D warnings` fails on a few intra-doc links (`oxide-mcp-server/src/lib.rs`, `oxide-mesh/src/crdt.rs`) | S |
+| H-08 | Make `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` pass for every crate (fixed so far: `oxide-mcp-server`, `oxide-compress`, the `oxide-mesh` CRDT link) and add it to CI | S |
+| H-09 | Remove the `oxide-browser-sh` profile folders that stay in the temp folder when Chrome still holds them at drop (close the browser first, then remove) | S |
 
-Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags).
+Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome).
 
 ## 2. Security: what is left
 
@@ -41,16 +41,24 @@ The review's keep / freeze / cut proposal per crate is not decided yet.
 
 | Id | Item | Crate | Effort |
 |----|------|-------|--------|
-| P-01 | CI job that runs `oxide-gen` on 5 to 10 large public specs and `cargo check`s the output | `oxide-gen` | M |
-| P-02 | Replace the hand-written proto parser with descriptor-based parsing (`protox` or `prost-build`) | `oxide-gen` | M |
-| P-03 | Run the MCP server against the official MCP inspector / conformance checks | `oxide-mcp-server` | S |
-| P-04 | Publish before/after token counts for `oxide-compress` on sample pages | `oxide-compress` | S |
+| P-08 | Run the `Real specs` workflow once; if GitHub REST fails or passes its 30-minute limit, mark it `known-failing` in `scripts/real-specs.sh` and in `docs/real-specs.md` | `oxide-gen` | S |
+| P-09 | Non-JSON request bodies (form, multipart) are dropped from generated clients; this covers every Stripe operation | `oxide-gen` | M |
+| P-10 | GraphQL clients send no selection set and use Rust type names as GraphQL types; check against a live GraphQL server | `oxide-gen` | M |
+| P-05 | Run the MCP server against the official MCP inspector (requirement-by-requirement check is done, see `docs/mcp-conformance.md`) | `oxide-mcp-server` | S |
+| P-06 | Run `AnthropicClient` once against the real API (only a mock server so far) | `oxide-llm-orchestrator` | S |
+| P-07 | Measure `oxide-compress` with a real tokenizer instead of the character estimate | `oxide-compress` | S |
+
+Done 2026-12-14: P-01 (`scripts/real-specs.sh`, weekly `Real specs` workflow, `docs/real-specs.md`), P-02 (`protox` descriptor parsing), P-03 (MCP conformance pass, `docs/mcp-conformance.md`), P-04 (`docs/compress-benchmarks.md`).
 
 ## 4. Gaps
 
 | Id | Item | Crate | Effort |
 |----|------|-------|--------|
-| G-01 | Native Anthropic Messages API client behind the existing `LlmClient` trait | `oxide-llm-orchestrator` | M |
+| G-02 | Send a tool result back to the model: `ChatMessage` has no tool-call id, so `AnthropicClient` cannot build a `tool_result` block | `oxide-llm-orchestrator` | S-M |
+| G-03 | MCP: Streamable HTTP transport, cancellation and progress (see the gap list in `docs/mcp-conformance.md`) | `oxide-mcp-server` | M |
+| G-04 | `oxide-compress::strip_metadata` removes angle-bracket placeholders such as `<service-name>` from plain text | `oxide-compress` | S |
+
+Done 2026-12-14: G-01 (`AnthropicClient`).
 
 ## Not planned
 
@@ -65,4 +73,4 @@ The review's keep / freeze / cut proposal per crate is not decided yet.
 
 ---
 
-*Last updated: 2026-12-12.*
+*Last updated: 2026-12-14.*

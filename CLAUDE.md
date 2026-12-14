@@ -59,7 +59,7 @@ All non-kernel crates expose a `*Module` struct (`kernel.rs` in each crate) that
 
 `spec file → parser → ApiSpec IR (ir.rs) → emitters → output dir`
 
-Three parsers normalize to one IR: `openapiv3` (OpenAPI), `apollo-parser` (GraphQL SDL), hand-rolled proto3 subset. Emitters produce: `Cargo.toml`, `src/lib.rs` (types + async `Client`), `src/main.rs` (clap CLI), `SKILL.md`, `mcp.json`, `module.json` (consumed by `oxide-k`).
+Three parsers normalize to one IR: `openapiv3` (OpenAPI), `apollo-parser` (GraphQL SDL), `protox` (proto compiled to a descriptor set; imports via `--proto-include`). Emitters produce: `Cargo.toml`, `src/lib.rs` (types + async `Client`), `src/main.rs` (clap CLI), `SKILL.md`, `mcp.json`, `module.json` (consumed by `oxide-k`).
 
 Test fixtures live in `crates/oxide-gen/tests/fixtures/` (`petstore.yaml`, `schema.graphql`, `echo.proto`).
 

@@ -1,20 +1,64 @@
 //! [`McpServer`] — JSON-RPC method dispatcher that drives the
 //! [`ToolRegistry`].
+//!
+//! # Protocol revisions
+//!
+//! The server speaks two eras of the Model Context Protocol on the same
+//! channel (see `docs/mcp-conformance.md` in the repository):
+//!
+//! * **Handshake revisions** (`2025-11-25`, `2025-06-18`, `2025-03-26`,
+//!   `2024-11-05`): the client opens with `initialize`. The server answers
+//!   with the requested revision when it is in that list, otherwise with
+//!   [`ServerInfo::protocol_version`].
+//! * **Per-request revision** (`2026-07-28`): there is no handshake. A
+//!   request that carries `io.modelcontextprotocol/protocolVersion` in
+//!   `params._meta` is served under that revision: results gain
+//!   `resultType` and the server identity in `_meta`, `server/discover` is
+//!   available and `ping` is not.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
 use crate::error::Result;
-use crate::rpc::{codes, JsonRpcRequest, JsonRpcResponse, RpcId};
+use crate::rpc::{codes, JsonRpcError, JsonRpcResponse, RpcId};
 use crate::tool::ToolRegistry;
 
-/// Server identity returned by `initialize`.
+/// Newest revision served through the `initialize` handshake.
+pub const LATEST_HANDSHAKE_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Revisions served through the `initialize` handshake, newest first.
+pub const HANDSHAKE_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Revisions served without a handshake (version sent in each request's
+/// `_meta`), newest first.
+pub const PER_REQUEST_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28"];
+
+/// Every revision the server accepts, newest first. Returned by
+/// `server/discover` and in "unsupported protocol version" errors.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const META_SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
+
+/// Server identity returned by `initialize` and `server/discover`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerInfo {
     /// Human-readable name.
     pub name: String,
     /// Semantic version.
     pub version: String,
-    /// MCP protocol version this server speaks.
+    /// Revision offered in the `initialize` answer when the client asks for
+    /// one that is not in [`HANDSHAKE_PROTOCOL_VERSIONS`]. A client that
+    /// asks for a listed revision gets that revision back.
     pub protocol_version: String,
 }
 
@@ -23,9 +67,56 @@ impl Default for ServerInfo {
         Self {
             name: "oxide-mcp-server".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            protocol_version: "2024-11-05".into(),
+            protocol_version: LATEST_HANDSHAKE_PROTOCOL_VERSION.into(),
         }
     }
+}
+
+/// Which set of rules a request is served under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Era {
+    /// `initialize`-based revisions (2025-11-25 and earlier).
+    Handshake,
+    /// Per-request metadata (2026-07-28).
+    PerRequest,
+}
+
+/// A JSON-RPC error on its way to the wire.
+struct Failure {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl Failure {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn into_response(self, id: RpcId) -> Value {
+        let response = JsonRpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: self.code,
+                message: self.message,
+                data: self.data,
+            }),
+        };
+        serde_json::to_value(response).unwrap_or(Value::Null)
+    }
+}
+
+/// What a request produces: a response, or (for `subscriptions/listen`) a
+/// notification with the response left open.
+enum Outcome {
+    Result(Value),
+    Notification(Value),
 }
 
 /// MCP server core. Holds the [`ToolRegistry`] and translates JSON-RPC
@@ -61,106 +152,282 @@ impl McpServer {
         &mut self.registry
     }
 
-    /// Handle one JSON-RPC request line and return the response line.
+    /// Handle one line from the client and return the line to send back,
+    /// if any.
     ///
-    /// Notifications (requests with `id = null` / absent) return `None`.
+    /// Returns `None` for notifications, for responses (the server never
+    /// sends requests, so it expects none) and for a batch made only of
+    /// those. The returned text is one JSON value with no line breaks.
+    ///
+    /// * Text that is not JSON gets a `-32700` error with a `null` id.
+    /// * JSON that is not a request (wrong `jsonrpc`, no `method`, an id
+    ///   that is not a string or an integer, an empty batch) gets `-32600`.
+    /// * A JSON array is answered as a JSON-RPC batch. Only revision
+    ///   `2025-03-26` has batches; the server answers them whatever the
+    ///   revision.
     pub async fn handle_line(&self, line: &str) -> Option<String> {
-        let request: JsonRpcRequest = match serde_json::from_str(line.trim()) {
-            Ok(r) => r,
+        let message: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
             Err(e) => {
-                let resp = JsonRpcResponse::err(
-                    RpcId::Null,
-                    codes::PARSE_ERROR,
-                    format!("invalid JSON: {e}"),
-                );
-                return Some(serde_json::to_string(&resp).unwrap_or_default());
+                let failure = Failure::new(codes::PARSE_ERROR, format!("invalid JSON: {e}"));
+                return Some(failure.into_response(RpcId::Null).to_string());
             }
         };
 
-        let id = request.id.clone().unwrap_or(RpcId::Null);
-        // Notifications: id absent / Null. JSON-RPC 2.0: no response.
-        let is_notification = request.id.is_none() || matches!(id, RpcId::Null);
+        let reply = match message {
+            Value::Array(items) if items.is_empty() => {
+                Some(Failure::new(codes::INVALID_REQUEST, "empty batch").into_response(RpcId::Null))
+            }
+            Value::Array(items) => {
+                let mut replies = Vec::new();
+                for item in items {
+                    if let Some(reply) = self.handle_message(item).await {
+                        replies.push(reply);
+                    }
+                }
+                (!replies.is_empty()).then_some(Value::Array(replies))
+            }
+            single => self.handle_message(single).await,
+        };
+        reply.map(|v| v.to_string())
+    }
 
-        let response = match self.dispatch(&request).await {
-            Ok(value) => JsonRpcResponse::ok(id, value),
-            Err((code, message)) => JsonRpcResponse::err(id, code, message),
+    /// Handle one JSON-RPC message (request, notification or response).
+    async fn handle_message(&self, message: Value) -> Option<Value> {
+        let invalid =
+            |why: &str| Some(Failure::new(codes::INVALID_REQUEST, why).into_response(RpcId::Null));
+
+        let Value::Object(mut message) = message else {
+            return invalid("a message must be a JSON object");
+        };
+        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return invalid("`jsonrpc` must be \"2.0\"");
+        }
+        let method = match message.remove("method") {
+            Some(Value::String(m)) => m,
+            Some(_) => return invalid("`method` must be a string"),
+            // A response to a request we never sent: nothing to answer.
+            None if message.contains_key("result") || message.contains_key("error") => {
+                tracing::debug!("ignoring an unexpected JSON-RPC response");
+                return None;
+            }
+            None => return invalid("`method` is missing"),
+        };
+        let id = match message.remove("id") {
+            None => None,
+            Some(Value::String(s)) => Some(RpcId::Str(s)),
+            Some(Value::Number(n)) if n.is_i64() => n.as_i64().map(RpcId::Number),
+            Some(_) => return invalid("`id` must be a string or an integer"),
         };
 
-        if is_notification {
-            None
-        } else {
-            Some(serde_json::to_string(&response).unwrap_or_default())
+        // Notifications never get a response and never run a request method.
+        let Some(id) = id else {
+            tracing::debug!(%method, "notification received");
+            return None;
+        };
+
+        let params = match message.remove("params") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(p)) => p,
+            Some(_) => {
+                let failure = Failure::new(codes::INVALID_PARAMS, "`params` must be an object");
+                return Some(failure.into_response(id));
+            }
+        };
+
+        match self.dispatch(&method, &params, &id).await {
+            Ok(Outcome::Result(result)) => {
+                serde_json::to_value(JsonRpcResponse::ok(id, result)).ok()
+            }
+            Ok(Outcome::Notification(notification)) => Some(notification),
+            Err(failure) => Some(failure.into_response(id)),
         }
+    }
+
+    /// Decide which rules a request is served under, and check the
+    /// per-request metadata when it is a 2026-07-28 request.
+    fn era(&self, method: &str, params: &Map<String, Value>) -> std::result::Result<Era, Failure> {
+        if method == "initialize" {
+            return Ok(Era::Handshake);
+        }
+        let meta = params.get("_meta").and_then(Value::as_object);
+        let version = meta.and_then(|m| m.get(META_PROTOCOL_VERSION));
+        if version.is_none() && method != "server/discover" {
+            return Ok(Era::Handshake);
+        }
+        let Some(version) = version.and_then(Value::as_str) else {
+            return Err(Failure::new(
+                codes::INVALID_PARAMS,
+                format!("`_meta` must carry the string `{META_PROTOCOL_VERSION}`"),
+            ));
+        };
+        if !PER_REQUEST_PROTOCOL_VERSIONS.contains(&version) {
+            return Err(Failure {
+                code: codes::UNSUPPORTED_PROTOCOL_VERSION,
+                message: "Unsupported protocol version".into(),
+                data: Some(json!({
+                    "supported": SUPPORTED_PROTOCOL_VERSIONS,
+                    "requested": version,
+                })),
+            });
+        }
+        let capabilities = meta.and_then(|m| m.get(META_CLIENT_CAPABILITIES));
+        if !capabilities.is_some_and(Value::is_object) {
+            return Err(Failure::new(
+                codes::INVALID_PARAMS,
+                format!("`_meta` must carry the object `{META_CLIENT_CAPABILITIES}`"),
+            ));
+        }
+        Ok(Era::PerRequest)
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({ "tools": { "listChanged": false } })
+    }
+
+    fn identity(&self) -> Value {
+        json!({ "name": self.info.name, "version": self.info.version })
+    }
+
+    /// Finish a result object: 2026-07-28 results carry `resultType` and the
+    /// server identity.
+    fn finish(&self, era: Era, mut result: Map<String, Value>) -> Outcome {
+        if era == Era::PerRequest {
+            result.insert("resultType".into(), json!("complete"));
+            result.insert("_meta".into(), json!({ META_SERVER_INFO: self.identity() }));
+        }
+        Outcome::Result(Value::Object(result))
     }
 
     async fn dispatch(
         &self,
-        request: &JsonRpcRequest,
-    ) -> std::result::Result<serde_json::Value, (i64, String)> {
-        match request.method.as_str() {
-            "initialize" => Ok(serde_json::json!({
-                "protocolVersion": self.info.protocol_version,
-                "serverInfo": {
-                    "name": self.info.name,
-                    "version": self.info.version,
-                },
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                }
-            })),
+        method: &str,
+        params: &Map<String, Value>,
+        id: &RpcId,
+    ) -> std::result::Result<Outcome, Failure> {
+        let era = self.era(method, params)?;
+        let object = |value: Value| match value {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
 
-            "tools/list" => Ok(serde_json::json!({
-                "tools": self.registry.descriptors(),
-            })),
-
-            "tools/call" => {
-                #[derive(Deserialize)]
-                struct CallParams {
-                    name: String,
-                    #[serde(default)]
-                    arguments: Option<serde_json::Value>,
-                }
-                let params: CallParams = match request.params.as_ref() {
-                    Some(p) => serde_json::from_value(p.clone())
-                        .map_err(|e| (codes::INVALID_PARAMS, format!("bad call params: {e}")))?,
-                    None => {
-                        return Err((
-                            codes::INVALID_PARAMS,
-                            "tools/call requires `name` and `arguments`".into(),
-                        ));
-                    }
+        match (method, era) {
+            ("initialize", _) => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let version = match requested {
+                    Some(v) if HANDSHAKE_PROTOCOL_VERSIONS.contains(&v) => v,
+                    _ => self.info.protocol_version.as_str(),
                 };
-                let tool = self.registry.get(&params.name).ok_or_else(|| {
-                    (
-                        codes::METHOD_NOT_FOUND,
-                        format!("unknown tool `{}`", params.name),
-                    )
-                })?;
-                match tool
-                    .invoke(params.arguments.unwrap_or_else(|| serde_json::json!({})))
-                    .await
-                {
-                    Ok(value) => Ok(serde_json::json!({
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": serde_json::to_string(&value).unwrap_or_default()
-                            }
-                        ],
-                        "structuredContent": value,
-                        "isError": false
+                Ok(self.finish(
+                    era,
+                    object(json!({
+                        "protocolVersion": version,
+                        "capabilities": self.capabilities(),
+                        "serverInfo": self.identity(),
                     })),
-                    Err(e) => Err((codes::TOOL_FAILED, e.to_string())),
-                }
+                ))
             }
 
-            // Acknowledge MCP lifecycle notifications without doing anything.
-            "notifications/initialized" | "notifications/cancelled" => Ok(serde_json::json!(null)),
+            ("server/discover", Era::PerRequest) => Ok(self.finish(
+                era,
+                object(json!({
+                    "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+                    "capabilities": self.capabilities(),
+                    "ttlMs": 0,
+                    "cacheScope": "public",
+                })),
+            )),
 
-            "ping" => Ok(serde_json::json!({"pong": true})),
+            // Removed from the protocol in 2026-07-28.
+            ("ping", Era::Handshake) => Ok(self.finish(era, Map::new())),
 
-            other => Err((codes::METHOD_NOT_FOUND, format!("unknown method `{other}`"))),
+            ("tools/list", _) => {
+                // The whole list is one page, so the server never hands out
+                // a cursor and any cursor it is given is unknown.
+                if params.get("cursor").is_some_and(|c| !c.is_null()) {
+                    return Err(Failure::new(codes::INVALID_PARAMS, "Invalid cursor"));
+                }
+                let mut result = object(json!({ "tools": self.registry.descriptors() }));
+                if era == Era::PerRequest {
+                    result.insert("ttlMs".into(), json!(0));
+                    result.insert("cacheScope".into(), json!("public"));
+                }
+                Ok(self.finish(era, result))
+            }
+
+            ("tools/call", _) => self.call_tool(era, params).await,
+
+            // The server has no change notifications to offer
+            // (`listChanged` is false), so it acknowledges an empty set and
+            // leaves the request open until the connection closes.
+            ("subscriptions/listen", Era::PerRequest) => Ok(Outcome::Notification(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": { META_SUBSCRIPTION_ID: id },
+                    "notifications": {},
+                },
+            }))),
+
+            (other, _) => Err(Failure::new(
+                codes::METHOD_NOT_FOUND,
+                format!("unknown method `{other}`"),
+            )),
         }
+    }
+
+    async fn call_tool(
+        &self,
+        era: Era,
+        params: &Map<String, Value>,
+    ) -> std::result::Result<Outcome, Failure> {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return Err(Failure::new(
+                codes::INVALID_PARAMS,
+                "tools/call requires a string `name`",
+            ));
+        };
+        let arguments = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(args @ Value::Object(_)) => args.clone(),
+            Some(_) => {
+                return Err(Failure::new(
+                    codes::INVALID_PARAMS,
+                    "tools/call `arguments` must be an object",
+                ));
+            }
+        };
+        // Unknown tool is a protocol error (-32602) in every revision.
+        let Some(tool) = self.registry.get(name) else {
+            return Err(Failure::new(
+                codes::INVALID_PARAMS,
+                format!("Unknown tool: {name}"),
+            ));
+        };
+
+        let mut result = Map::new();
+        match tool.invoke(arguments).await {
+            Ok(value) => {
+                let text = serde_json::to_string(&value).unwrap_or_default();
+                result.insert("content".into(), json!([{ "type": "text", "text": text }]));
+                // Before 2026-07-28 `structuredContent` must be an object.
+                if value.is_object() || era == Era::PerRequest {
+                    result.insert("structuredContent".into(), value);
+                }
+                result.insert("isError".into(), json!(false));
+            }
+            // A tool that ran and failed is a result the model can read,
+            // not a JSON-RPC error.
+            Err(e) => {
+                tracing::debug!(tool = %name, error = %e, "tool call failed");
+                result.insert(
+                    "content".into(),
+                    json!([{ "type": "text", "text": e.to_string() }]),
+                );
+                result.insert("isError".into(), json!(true));
+            }
+        }
+        Ok(self.finish(era, result))
     }
 
     /// Serve over HTTP / Server-Sent Events. Requires the `sse` feature.
@@ -310,10 +577,7 @@ mod tests {
         }"#;
         let resp = server.handle_line(req).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        assert_eq!(
-            v["error"]["code"],
-            serde_json::json!(codes::METHOD_NOT_FOUND)
-        );
+        assert_eq!(v["error"]["code"], serde_json::json!(codes::INVALID_PARAMS));
     }
 
     #[tokio::test]

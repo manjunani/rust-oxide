@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuring retries | Tessel documentation</title>
+<meta name="description" content="How Tessel retries failed jobs: attempts, backoff, jitter and the dead-letter queue.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Configuring retries">
+<meta property="og:description" content="How Tessel retries failed jobs: attempts, backoff, jitter and the dead-letter queue.">
+<meta property="og:image" content="https://cdn.example.test/og/guides/retries-1200x630.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://www.example.test/guides/retries">
+<link rel="preconnect" href="https://cdn.example.test" crossorigin>
+<link rel="preload" as="font" type="font/woff2" href="https://cdn.example.test/fonts/inter-var.woff2" crossorigin>
+<link rel="stylesheet" href="https://cdn.example.test/assets/app.3f9a1c7e.css">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<style>
+:root{--bg:#ffffff;--fg:#0f172a;--muted:#64748b;--accent:#2563eb;--radius:8px;--font:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;font-family:var(--font);color:var(--fg);background:var(--bg);line-height:1.6}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+@media (max-width:768px){.nav__mega{display:none}.layout{grid-template-columns:1fr}.sidebar{order:2}}
+.guides/retries-0{min-height:14px;color:#2563eb;background-color:#b91c1c;transition:opacity .7s ease-in-out}
+.guides/retries-0:hover,.guides/retries-0:focus-visible{opacity:.7;outline:2px solid #2563eb;outline-offset:2px}
+.guides/retries-1{gap:26px;color:#e2e8f0;background-color:#f8fafc;transition:opacity .9s ease-in-out}
+.guides/retries-2{font-size:14px;color:#334155;background-color:#0f172a;transition:opacity .4s ease-in-out}
+.guides/retries-3{line-height:34px;color:#b91c1c;background-color:#2563eb;transition:opacity .8s ease-in-out}
+.guides/retries-4{font-size:6px;color:#0f172a;background-color:#b91c1c;transition:opacity .7s ease-in-out}
+.guides/retries-5{gap:48px;color:#334155;background-color:#f8fafc;transition:opacity .4s ease-in-out}
+.guides/retries-6{max-width:43px;color:#0f172a;background-color:#e2e8f0;transition:opacity .6s ease-in-out}
+.guides/retries-7{font-size:18px;color:#15803d;background-color:#e2e8f0;transition:opacity .6s ease-in-out}
+.guides/retries-7:hover,.guides/retries-7:focus-visible{opacity:.6;outline:2px solid #15803d;outline-offset:2px}
+.guides/retries-8{margin:43px;color:#334155;background-color:#1e293b;transition:opacity .6s ease-in-out}
+.guides/retries-9{gap:24px;color:#f8fafc;background-color:#f8fafc;transition:opacity .1s ease-in-out}
+.guides/retries-10{border-radius:12px;color:#e2e8f0;background-color:#15803d;transition:opacity .8s ease-in-out}
+.guides/retries-11{min-height:38px;color:#e2e8f0;background-color:#15803d;transition:opacity .3s ease-in-out}
+.guides/retries-12{gap:30px;color:#1e293b;background-color:#2563eb;transition:opacity .7s ease-in-out}
+.guides/retries-13{line-height:39px;color:#0f172a;background-color:#1e293b;transition:opacity .9s ease-in-out}
+.guides/retries-14{min-height:4px;color:#1e293b;background-color:#1e293b;transition:opacity .3s ease-in-out}
+.guides/retries-14:hover,.guides/retries-14:focus-visible{opacity:.7;outline:2px solid #1e293b;outline-offset:2px}
+.guides/retries-15{border-radius:38px;color:#b91c1c;background-color:#b91c1c;transition:opacity .7s ease-in-out}
+.guides/retries-16{gap:26px;color:#e2e8f0;background-color:#f8fafc;transition:opacity .7s ease-in-out}
+.guides/retries-17{line-height:39px;color:#e2e8f0;background-color:#1e293b;transition:opacity .8s ease-in-out}
+.guides/retries-18{min-height:33px;color:#1e293b;background-color:#0f172a;transition:opacity .6s ease-in-out}
+.guides/retries-19{padding:11px;color:#0f172a;background-color:#334155;transition:opacity .8s ease-in-out}
+.guides/retries-20{padding:40px;color:#2563eb;background-color:#334155;transition:opacity .3s ease-in-out}
+.guides/retries-21{margin:42px;color:#2563eb;background-color:#f8fafc;transition:opacity .9s ease-in-out}
+.guides/retries-21:hover,.guides/retries-21:focus-visible{opacity:.8;outline:2px solid #2563eb;outline-offset:2px}
+.guides/retries-22{padding:16px;color:#f8fafc;background-color:#1e293b;transition:opacity .5s ease-in-out}
+.guides/retries-23{margin:48px;color:#f8fafc;background-color:#0f172a;transition:opacity .4s ease-in-out}
+.guides/retries-24{font-size:22px;color:#0f172a;background-color:#f8fafc;transition:opacity .6s ease-in-out}
+.guides/retries-25{min-height:21px;color:#1e293b;background-color:#f8fafc;transition:opacity .8s ease-in-out}
+.guides/retries-26{gap:47px;color:#f8fafc;background-color:#b91c1c;transition:opacity .3s ease-in-out}
+.guides/retries-27{border-radius:5px;color:#e2e8f0;background-color:#334155;transition:opacity .2s ease-in-out}
+.guides/retries-28{font-size:48px;color:#0f172a;background-color:#b91c1c;transition:opacity .3s ease-in-out}
+.guides/retries-28:hover,.guides/retries-28:focus-visible{opacity:.8;outline:2px solid #0f172a;outline-offset:2px}
+.guides/retries-29{min-height:19px;color:#15803d;background-color:#334155;transition:opacity .5s ease-in-out}
+.guides/retries-30{border-radius:46px;color:#334155;background-color:#0f172a;transition:opacity .3s ease-in-out}
+.guides/retries-31{gap:3px;color:#e2e8f0;background-color:#f8fafc;transition:opacity .4s ease-in-out}
+.guides/retries-32{font-size:5px;color:#0f172a;background-color:#334155;transition:opacity .6s ease-in-out}
+.guides/retries-33{margin:40px;color:#2563eb;background-color:#2563eb;transition:opacity .3s ease-in-out}
+.guides/retries-34{min-height:20px;color:#b91c1c;background-color:#15803d;transition:opacity .6s ease-in-out}
+.guides/retries-35{gap:21px;color:#334155;background-color:#b91c1c;transition:opacity .2s ease-in-out}
+.guides/retries-35:hover,.guides/retries-35:focus-visible{opacity:.8;outline:2px solid #334155;outline-offset:2px}
+.guides/retries-36{padding:13px;color:#b91c1c;background-color:#334155;transition:opacity .5s ease-in-out}
+.guides/retries-37{line-height:26px;color:#2563eb;background-color:#b91c1c;transition:opacity .4s ease-in-out}
+.guides/retries-38{line-height:48px;color:#0f172a;background-color:#e2e8f0;transition:opacity .9s ease-in-out}
+.guides/retries-39{margin:7px;color:#334155;background-color:#b91c1c;transition:opacity .5s ease-in-out}
+.guides/retries-40{margin:23px;color:#334155;background-color:#b91c1c;transition:opacity .1s ease-in-out}
+.guides/retries-41{max-width:29px;color:#1e293b;background-color:#0f172a;transition:opacity .3s ease-in-out}
+.guides/retries-42{padding:13px;color:#0f172a;background-color:#f8fafc;transition:opacity .2s ease-in-out}
+.guides/retries-42:hover,.guides/retries-42:focus-visible{opacity:.9;outline:2px solid #0f172a;outline-offset:2px}
+.guides/retries-43{min-height:27px;color:#e2e8f0;background-color:#e2e8f0;transition:opacity .1s ease-in-out}
+.guides/retries-44{padding:30px;color:#1e293b;background-color:#e2e8f0;transition:opacity .7s ease-in-out}
+.guides/retries-45{font-size:6px;color:#334155;background-color:#0f172a;transition:opacity .9s ease-in-out}
+.guides/retries-46{min-height:45px;color:#15803d;background-color:#f8fafc;transition:opacity .9s ease-in-out}
+.guides/retries-47{min-height:34px;color:#b91c1c;background-color:#2563eb;transition:opacity .9s ease-in-out}
+.guides/retries-48{padding:47px;color:#15803d;background-color:#e2e8f0;transition:opacity .8s ease-in-out}
+.guides/retries-49{max-width:15px;color:#1e293b;background-color:#2563eb;transition:opacity .2s ease-in-out}
+.guides/retries-49:hover,.guides/retries-49:focus-visible{opacity:.5;outline:2px solid #1e293b;outline-offset:2px}
+.guides/retries-50{margin:31px;color:#334155;background-color:#1e293b;transition:opacity .6s ease-in-out}
+.guides/retries-51{max-width:38px;color:#15803d;background-color:#f8fafc;transition:opacity .1s ease-in-out}
+.guides/retries-52{padding:8px;color:#2563eb;background-color:#334155;transition:opacity .7s ease-in-out}
+.guides/retries-53{border-radius:30px;color:#f8fafc;background-color:#e2e8f0;transition:opacity .9s ease-in-out}
+.guides/retries-54{min-height:23px;color:#15803d;background-color:#334155;transition:opacity .5s ease-in-out}
+.guides/retries-55{max-width:37px;color:#1e293b;background-color:#15803d;transition:opacity .7s ease-in-out}
+.guides/retries-56{line-height:19px;color:#1e293b;background-color:#f8fafc;transition:opacity .9s ease-in-out}
+.guides/retries-56:hover,.guides/retries-56:focus-visible{opacity:.7;outline:2px solid #1e293b;outline-offset:2px}
+.guides/retries-57{font-size:23px;color:#15803d;background-color:#1e293b;transition:opacity .2s ease-in-out}
+.guides/retries-58{line-height:45px;color:#2563eb;background-color:#0f172a;transition:opacity .2s ease-in-out}
+.guides/retries-59{line-height:1px;color:#b91c1c;background-color:#e2e8f0;transition:opacity .8s ease-in-out}
+.guides/retries-60{max-width:30px;color:#b91c1c;background-color:#15803d;transition:opacity .6s ease-in-out}
+.guides/retries-61{max-width:21px;color:#334155;background-color:#15803d;transition:opacity .5s ease-in-out}
+.guides/retries-62{font-size:9px;color:#e2e8f0;background-color:#334155;transition:opacity .6s ease-in-out}
+.guides/retries-63{max-width:32px;color:#e2e8f0;background-color:#f8fafc;transition:opacity .5s ease-in-out}
+.guides/retries-63:hover,.guides/retries-63:focus-visible{opacity:.7;outline:2px solid #e2e8f0;outline-offset:2px}
+.guides/retries-64{border-radius:4px;color:#f8fafc;background-color:#15803d;transition:opacity .5s ease-in-out}
+.guides/retries-65{margin:35px;color:#e2e8f0;background-color:#f8fafc;transition:opacity .2s ease-in-out}
+.guides/retries-66{font-size:41px;color:#1e293b;background-color:#f8fafc;transition:opacity .5s ease-in-out}
+.guides/retries-67{font-size:16px;color:#e2e8f0;background-color:#b91c1c;transition:opacity .1s ease-in-out}
+.guides/retries-68{margin:36px;color:#15803d;background-color:#334155;transition:opacity .3s ease-in-out}
+.guides/retries-69{border-radius:13px;color:#e2e8f0;background-color:#15803d;transition:opacity .5s ease-in-out}
+</style>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Configuring retries", "dateModified": "2026-11-30", "isPartOf": {"@type": "WebSite", "name": "Tessel documentation", "url": "https://docs.example.test"}}</script>
+<script>
+window.dataLayer = window.dataLayer || [];
+function track(){dataLayer.push(arguments);}
+track('js', new Date());
+track('config', 'TRK-000000-X', { anonymize_ip: true, page_path: window.location.pathname });
+(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'start':new Date().getTime(),event:'boot.js'});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='https://metrics.example.test/boot.js?id='+i+dl;f.parentNode.insertBefore(j,f);})(window,document,'script','dataLayer','TRK-000000-X');
+document.addEventListener('DOMContentLoaded', function () {
+  var items = document.querySelectorAll('[data-track]');
+  for (var i = 0; i < items.length; i++) {
+    items[i].addEventListener('click', function (e) {
+      track('event', 'click', { label: e.currentTarget.getAttribute('data-track'), ts: Date.now() });
+    });
+  }
+  if (!localStorage.getItem('consent')) { document.getElementById('consent-banner').hidden = false; }
+});
+</script>
+</head>
+
+<body class="page">
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="consent-banner" class="consent" role="dialog" aria-label="Cookie consent" hidden>
+<p>We use cookies to keep the site working and to understand how it is used. See our <a href="/legal/cookies">Cookie Policy</a>.</p>
+<button type="button" class="btn btn--primary" data-track="consent-accept">Accept all cookies</button>
+<button type="button" class="btn" data-track="consent-manage">Manage cookie preferences</button>
+</div>
+<header class="site-header" role="banner">
+<a class="logo" href="/" aria-label="Tessel home"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M18.88 6.32C 17.99 0.85L 18.45 11.28a 19.34 1.73L 4.68 3.26Q 6.35 14.11l 3.44 11.96C 21.44 0.92C 4.62 13.89a 2.19 12.68z"/><path fill-rule="evenodd" clip-rule="evenodd" d="M7.39 13.35Q 12.48 18.77l 17.18 13.21a 12.54 23.09a 20.61 10.99l 16.40 17.81L 6.94 15.15a 10.18 21.62C 19.56 20.93C 20.64 15.11z"/></svg><span>Tessel</span></a>
+<nav class="nav" aria-label="Primary">
+<ul class="nav__list">
+<li class="nav__item"><button class="nav__toggle" aria-expanded="false" aria-controls="mega-docs" data-track="nav-docs">Docs<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M8.97 22.97Q 1.34 6.53Q 8.95 8.38L 19.50 15.66l 18.61 22.13L 11.38 15.05L 17.66 5.32Q 19.26 19.23C 13.78 11.61L 22.05 0.45Q 8.68 6.25C 3.12 2.74a 9.70 15.03Q 7.70 5.80z"/></svg></button>
+<div class="nav__mega" id="mega-docs"><ul>
+<li><a class="nav__link" href="/docs/getting-started" data-track="nav-getting-started" data-pos="17">Getting started</a></li>
+<li><a class="nav__link" href="/docs/concepts" data-track="nav-concepts" data-pos="59">Concepts</a></li>
+<li><a class="nav__link" href="/docs/guides" data-track="nav-guides" data-pos="99">Guides</a></li>
+<li><a class="nav__link" href="/docs/api-reference" data-track="nav-api-reference" data-pos="14">API reference</a></li>
+<li><a class="nav__link" href="/docs/cli-reference" data-track="nav-cli-reference" data-pos="4">CLI reference</a></li>
+<li><a class="nav__link" href="/docs/configuration" data-track="nav-configuration" data-pos="44">Configuration</a></li>
+<li><a class="nav__link" href="/docs/changelog" data-track="nav-changelog" data-pos="8">Changelog</a></li>
+<li><a class="nav__link" href="/docs/migration" data-track="nav-migration" data-pos="14">Migration</a></li>
+</ul></div></li>
+<li class="nav__item"><button class="nav__toggle" aria-expanded="false" aria-controls="mega-community" data-track="nav-community">Community<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M8.23 3.78L 10.97 17.96a 3.82 1.46L 5.80 5.22L 3.60 22.70L 4.98 10.56C 0.59 16.90Q 20.48 4.92Q 13.83 21.17L 10.18 22.41Q 18.63 12.59L 17.49 16.65z"/></svg></button>
+<div class="nav__mega" id="mega-community"><ul>
+<li><a class="nav__link" href="/community/forum" data-track="nav-forum" data-pos="17">Forum</a></li>
+<li><a class="nav__link" href="/community/chat" data-track="nav-chat" data-pos="43">Chat</a></li>
+<li><a class="nav__link" href="/community/contributing" data-track="nav-contributing" data-pos="49">Contributing</a></li>
+<li><a class="nav__link" href="/community/code-of-conduct" data-track="nav-code-of-conduct" data-pos="98">Code of conduct</a></li>
+<li><a class="nav__link" href="/community/showcase" data-track="nav-showcase" data-pos="58">Showcase</a></li>
+<li><a class="nav__link" href="/community/events" data-track="nav-events" data-pos="83">Events</a></li>
+</ul></div></li>
+<li class="nav__item"><button class="nav__toggle" aria-expanded="false" aria-controls="mega-resources" data-track="nav-resources">Resources<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M6.44 7.84C 16.16 16.96C 17.50 16.59L 18.32 7.74Q 22.65 2.25l 5.77 22.05a 1.71 13.24C 3.00 23.60a 11.45 8.56Q 5.27 18.08Q 6.34 8.68Q 12.03 12.50C 2.67 16.52l 8.30 17.29a 18.71 23.17z"/></svg></button>
+<div class="nav__mega" id="mega-resources"><ul>
+<li><a class="nav__link" href="/resources/blog" data-track="nav-blog" data-pos="44">Blog</a></li>
+<li><a class="nav__link" href="/resources/tutorials" data-track="nav-tutorials" data-pos="62">Tutorials</a></li>
+<li><a class="nav__link" href="/resources/examples" data-track="nav-examples" data-pos="82">Examples</a></li>
+<li><a class="nav__link" href="/resources/security" data-track="nav-security" data-pos="67">Security</a></li>
+<li><a class="nav__link" href="/resources/status" data-track="nav-status" data-pos="29">Status</a></li>
+<li><a class="nav__link" href="/resources/roadmap" data-track="nav-roadmap" data-pos="55">Roadmap</a></li>
+</ul></div></li>
+</ul>
+</nav>
+<form class="search" role="search" action="/search" method="get"><label class="sr-only" for="q">Search</label><input id="q" name="q" type="search" placeholder="Search Tessel" autocomplete="off"><button type="submit" aria-label="Search"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M14.80 15.54Q 13.75 16.11L 9.99 19.91a 23.04 15.62a 1.50 22.49Q 19.79 17.25L 5.26 16.41Q 6.18 2.21a 1.66 12.84a 6.64 20.73L 8.05 9.19C 17.68 0.33z"/></svg></button></form>
+<a class="btn btn--ghost" href="/account/sign-in" data-track="sign-in">Sign in</a>
+</header>
+<div class="version-bar"><label for="ver">Version</label><select id="ver" name="ver"><option value="3.2" selected>3.2</option><option value="3.1">3.1</option><option value="3.0">3.0</option><option value="2.9">2.9</option><option value="2.8">2.8</option><option value="2.7">2.7</option><option value="1.x">1.x</option></select><span class="badge">stable</span></div>
+<div class="layout layout--docs">
+<nav class="sidenav" aria-label="Documentation">
+<details class="sidenav__group"><summary>Getting started</summary><ul><li><a href="/getting-started/installation" class="sidenav__link" data-track="sidenav">Installation</a></li><li><a href="/getting-started/quick-start" class="sidenav__link" data-track="sidenav">Quick start</a></li><li><a href="/getting-started/your-first-job" class="sidenav__link" data-track="sidenav">Your first job</a></li><li><a href="/getting-started/project-layout" class="sidenav__link" data-track="sidenav">Project layout</a></li></ul></details>
+<details class="sidenav__group"><summary>Concepts</summary><ul><li><a href="/concepts/queues" class="sidenav__link" data-track="sidenav">Queues</a></li><li><a href="/concepts/jobs" class="sidenav__link" data-track="sidenav">Jobs</a></li><li><a href="/concepts/workers" class="sidenav__link" data-track="sidenav">Workers</a></li><li><a href="/concepts/schedules" class="sidenav__link" data-track="sidenav">Schedules</a></li><li><a href="/concepts/results" class="sidenav__link" data-track="sidenav">Results</a></li><li><a href="/concepts/dead-letter-queue" class="sidenav__link" data-track="sidenav">Dead-letter queue</a></li></ul></details>
+<details class="sidenav__group" open><summary>Guides</summary><ul><li><a href="/guides/configuring-retries" class="sidenav__link is-active" data-track="sidenav">Configuring retries</a></li><li><a href="/guides/rate-limiting" class="sidenav__link" data-track="sidenav">Rate limiting</a></li><li><a href="/guides/priorities" class="sidenav__link" data-track="sidenav">Priorities</a></li><li><a href="/guides/idempotent-jobs" class="sidenav__link" data-track="sidenav">Idempotent jobs</a></li><li><a href="/guides/testing-jobs" class="sidenav__link" data-track="sidenav">Testing jobs</a></li><li><a href="/guides/monitoring" class="sidenav__link" data-track="sidenav">Monitoring</a></li><li><a href="/guides/deploying-workers" class="sidenav__link" data-track="sidenav">Deploying workers</a></li><li><a href="/guides/graceful-shutdown" class="sidenav__link" data-track="sidenav">Graceful shutdown</a></li><li><a href="/guides/batching" class="sidenav__link" data-track="sidenav">Batching</a></li><li><a href="/guides/encryption-at-rest" class="sidenav__link" data-track="sidenav">Encryption at rest</a></li></ul></details>
+<details class="sidenav__group"><summary>Reference</summary><ul><li><a href="/reference/tessel-toml" class="sidenav__link" data-track="sidenav">tessel.toml</a></li><li><a href="/reference/python-api" class="sidenav__link" data-track="sidenav">Python API</a></li><li><a href="/reference/cli" class="sidenav__link" data-track="sidenav">CLI</a></li><li><a href="/reference/metrics" class="sidenav__link" data-track="sidenav">Metrics</a></li><li><a href="/reference/error-codes" class="sidenav__link" data-track="sidenav">Error codes</a></li><li><a href="/reference/environment-variables" class="sidenav__link" data-track="sidenav">Environment variables</a></li></ul></details>
+<details class="sidenav__group"><summary>Operations</summary><ul><li><a href="/operations/upgrading" class="sidenav__link" data-track="sidenav">Upgrading</a></li><li><a href="/operations/backups" class="sidenav__link" data-track="sidenav">Backups</a></li><li><a href="/operations/scaling" class="sidenav__link" data-track="sidenav">Scaling</a></li><li><a href="/operations/troubleshooting" class="sidenav__link" data-track="sidenav">Troubleshooting</a></li></ul></details>
+</nav>
+<main id="main" class="doc" role="main">
+<nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">Docs</a></li><li><a href="/guides">Guides</a></li></ol></nav>
+<article class="doc__body">
+<h1 id="configuring-retries">Configuring retries<a class="anchor" href="#configuring-retries" aria-label="Link to this heading">#</a></h1>
+<p class="lead">A job that raises an error is retried until it succeeds or runs out of attempts. This guide covers how to set the number of attempts, how the delay between them grows, and what happens to a job that never succeeds.</p>
+<div class="admonition admonition--note" role="note"><p class="admonition__title">Note</p><p>Retries apply to errors raised inside the job. A worker that is killed mid-job is handled by the visibility timeout instead; see <a href="/guides/graceful-shutdown">Graceful shutdown</a>.</p></div>
+<h2 id="defaults">Defaults<a class="anchor" href="#defaults" aria-label="Link to this heading">#</a></h2>
+<p>Out of the box every job gets 3 attempts with exponential backoff starting at 10 seconds. The second attempt runs about 10 seconds after the first failure and the third about 20 seconds after the second.</p>
+<h2 id="setting-attempts-and-backoff">Setting attempts and backoff<a class="anchor" href="#setting-attempts-and-backoff" aria-label="Link to this heading">#</a></h2>
+<p>Set queue-wide defaults in <code>tessel.toml</code>. Values under a named queue override the <code>[retry]</code> table.</p>
+<div class="codeblock" data-lang="toml"><div class="codeblock__bar"><span class="codeblock__lang">toml</span><button type="button" class="codeblock__copy" data-track="copy-code" aria-label="Copy code"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M5.05 1.56L 10.17 19.59C 18.12 8.28a 4.43 12.99L 13.63 11.26Q 11.86 1.42a 9.08 0.26l 10.92 19.43a 10.06 14.39a 11.57 0.67a 12.45 7.51Q 21.78 4.82a 16.18 12.96L 17.43 7.48L 15.08 8.50z"/></svg><span>Copy</span></button></div><pre><code class="language-toml">[retry]
+max_attempts = 5
+backoff = "exponential"
+base_delay_seconds = 10
+max_delay_seconds = 900
+jitter = 0.2
+
+[queues.emails.retry]
+max_attempts = 8
+base_delay_seconds = 30
+</code></pre></div>
+<p>The delay before attempt <em>n</em> is <code>base_delay_seconds * 2^(n-2)</code>, capped at <code>max_delay_seconds</code>. With the settings above the delays are 10, 20, 40 and 80 seconds.</p>
+<table class="params"><thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>max_attempts</code></td><td>integer</td><td><code>3</code></td><td>Total runs of a job, the first one included.</td></tr><tr><td><code>backoff</code></td><td>string</td><td><code>"exponential"</code></td><td>One of "fixed", "linear" or "exponential".</td></tr><tr><td><code>base_delay_seconds</code></td><td>integer</td><td><code>10</code></td><td>Delay before the second attempt.</td></tr><tr><td><code>max_delay_seconds</code></td><td>integer</td><td><code>3600</code></td><td>Upper limit for any single delay.</td></tr><tr><td><code>jitter</code></td><td>float</td><td><code>0.1</code></td><td>Random spread added to each delay, as a fraction of it.</td></tr></tbody></table>
+<h2 id="per-job-overrides">Per-job overrides<a class="anchor" href="#per-job-overrides" aria-label="Link to this heading">#</a></h2>
+<p>Pass retry options to the decorator to override the queue settings for one job. Raise <code>NoRetry</code> to fail at once without using the remaining attempts.</p>
+<div class="codeblock" data-lang="python"><div class="codeblock__bar"><span class="codeblock__lang">python</span><button type="button" class="codeblock__copy" data-track="copy-code" aria-label="Copy code"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M2.34 2.10l 22.61 3.56a 23.74 23.46C 6.00 17.17Q 5.55 18.08L 19.46 20.81l 11.52 0.44l 3.65 10.02z"/></svg><span>Copy</span></button></div><pre><code class="language-python"><span class="k">from</span> tessel <span class="k">import</span> job, NoRetry
+
+@job(queue="emails", max_attempts=8, base_delay_seconds=30)
+<span class="k">def</span> send_receipt(order_id: int) -&gt; <span class="k">None</span>:
+    order = load_order(order_id)
+    <span class="k">if</span> order is <span class="k">None</span>:
+        <span class="c"># nothing to retry: the order was deleted</span>
+        <span class="k">raise</span> NoRetry(f"order {order_id} <span class="k">not</span> found")
+    <span class="k">if</span> order.total &lt; 0:
+        <span class="k">raise</span> ValueError("negative total")
+    mailer.send(order.email, render_receipt(order))
+</code></pre></div>
+<h2 id="retrying-only-some-errors">Retrying only some errors<a class="anchor" href="#retrying-only-some-errors" aria-label="Link to this heading">#</a></h2>
+<p>By default every exception counts as retryable. Use <code>retry_on</code> to list the ones that should be retried; anything else fails the job immediately.</p>
+<div class="codeblock" data-lang="python"><div class="codeblock__bar"><span class="codeblock__lang">python</span><button type="button" class="codeblock__copy" data-track="copy-code" aria-label="Copy code"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.15 20.85a 12.45 15.01Q 15.81 1.73a 15.15 16.49a 18.34 3.57C 23.42 15.19Q 3.00 17.18a 22.03 19.92z"/></svg><span>Copy</span></button></div><pre><code class="language-python"><span class="k">from</span> tessel <span class="k">import</span> job
+<span class="k">from</span> httpx <span class="k">import</span> TimeoutException, ConnectError
+
+@job(retry_on=(TimeoutException, ConnectError))
+<span class="k">def</span> sync_inventory(shop_id: str) -&gt; int:
+    <span class="k">with</span> api_client(shop_id) <span class="k">as</span> client:
+        <span class="k">return</span> client.pull_changes()
+</code></pre></div>
+<h2 id="the-dead-letter-queue">The dead-letter queue<a class="anchor" href="#the-dead-letter-queue" aria-label="Link to this heading">#</a></h2>
+<p>Jobs that exhaust their attempts are moved to the dead-letter queue. They stay there for 14 days, with the arguments, the last error and the full attempt history, and can be inspected or requeued from the command line.</p>
+<div class="codeblock" data-lang="shell"><div class="codeblock__bar"><span class="codeblock__lang">shell</span><button type="button" class="codeblock__copy" data-track="copy-code" aria-label="Copy code"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M19.79 15.67l 13.76 5.64C 23.38 9.25Q 5.08 16.42L 7.44 12.76L 20.50 5.24Q 14.77 16.03a 1.33 3.81a 7.40 14.95C 14.75 8.96L 4.64 10.55L 14.83 21.37L 9.52 7.91C 13.24 21.75C 2.12 2.59z"/></svg><span>Copy</span></button></div><pre><code class="language-shell">tessel dead list --queue emails
+tessel dead show 01JD8Z2K7Q
+tessel dead requeue 01JD8Z2K7Q
+tessel dead purge --older-than 7d
+</code></pre></div>
+<h2 id="running-a-worker">Running a worker<a class="anchor" href="#running-a-worker" aria-label="Link to this heading">#</a></h2>
+<p>Retry settings are read when the worker starts. Restart workers after changing <code>tessel.toml</code>.</p>
+<div class="codeblock" data-lang="shell"><div class="codeblock__bar"><span class="codeblock__lang">shell</span><button type="button" class="codeblock__copy" data-track="copy-code" aria-label="Copy code"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M17.17 12.18a 12.73 1.76a 22.28 5.93C 17.01 9.11L 17.76 19.82L 0.11 9.62l 3.95 19.98l 11.21 0.03L 16.88 21.62Q 6.87 15.97a 13.47 20.51L 10.63 8.74z"/></svg><span>Copy</span></button></div><pre><code class="language-shell">tessel worker --queue emails --concurrency 8
+</code></pre></div>
+<div class="admonition admonition--warning" role="note"><p class="admonition__title">Warning</p><p>A retried job runs again from the start. Make jobs idempotent, or a retry after a partial failure can send the same email twice. See <a href="/guides/idempotent-jobs">Idempotent jobs</a>.</p></div>
+<h2 id="checking-what-happened">Checking what happened<a class="anchor" href="#checking-what-happened" aria-label="Link to this heading">#</a></h2>
+<p>Each attempt emits a <code>tessel_job_attempts_total</code> counter with a <code>result</code> label of <code>ok</code>, <code>retry</code> or <code>dead</code>. A rising <code>retry</code> rate with a flat <code>dead</code> rate usually means a dependency is slow, not down.</p>
+<nav class="pager" aria-label="Pages"><a class="pager__prev" href="/guides/testing-jobs" rel="prev">&larr; Testing jobs</a><a class="pager__next" href="/guides/rate-limiting" rel="next">Rate limiting &rarr;</a></nav>
+<div class="feedback"><p>Was this page helpful?</p><button type="button" data-track="feedback-yes">Yes</button><button type="button" data-track="feedback-no">No</button><a href="https://code.example.test/tessel/docs/edit/main/guides/retries.md" rel="noopener">Edit this page</a><span class="updated">Last updated 30 November 2026</span></div>
+</article>
+</main>
+<aside class="toc" aria-label="On this page"><h2>On this page</h2><ul><li><a href="#defaults">Defaults</a></li><li><a href="#setting-attempts-and-backoff">Setting attempts and backoff</a></li><li><a href="#per-job-overrides">Per-job overrides</a></li><li><a href="#retrying-only-some-errors">Retrying only some errors</a></li><li><a href="#the-dead-letter-queue">The dead-letter queue</a></li><li><a href="#running-a-worker">Running a worker</a></li><li><a href="#checking-what-happened">Checking what happened</a></li></ul><div class="sponsor"><p>Tessel is free software. Sponsors keep it maintained.</p><a class="btn" href="/sponsors" data-track="sponsor">Become a sponsor</a></div></aside>
+</div>
+<footer class="site-footer" role="contentinfo">
+<div class="newsletter"><h2>Stay in the loop</h2><p>Subscribe to our newsletter for a weekly summary. No spam, unsubscribe at any time.</p><form action="/newsletter" method="post"><label class="sr-only" for="nl-email">Email address</label><input id="nl-email" type="email" name="email" placeholder="you@example.test" required><button type="submit" class="btn btn--primary" data-track="newsletter-submit">Subscribe</button></form></div>
+<div class="footer__cols">
+<div class="footer__col"><h3>Project</h3><ul>
+<li><a href="/about" data-track="footer-about">About</a></li>
+<li><a href="/releases" data-track="footer-releases">Releases</a></li>
+<li><a href="/roadmap" data-track="footer-roadmap">Roadmap</a></li>
+<li><a href="/governance" data-track="footer-governance">Governance</a></li>
+<li><a href="/sponsors" data-track="footer-sponsors">Sponsors</a></li>
+</ul></div>
+<div class="footer__col"><h3>Docs</h3><ul>
+<li><a href="/getting-started" data-track="footer-getting-started">Getting started</a></li>
+<li><a href="/guides" data-track="footer-guides">Guides</a></li>
+<li><a href="/api-reference" data-track="footer-api-reference">API reference</a></li>
+<li><a href="/cli-reference" data-track="footer-cli-reference">CLI reference</a></li>
+<li><a href="/faq" data-track="footer-faq">FAQ</a></li>
+</ul></div>
+<div class="footer__col"><h3>Community</h3><ul>
+<li><a href="/forum" data-track="footer-forum">Forum</a></li>
+<li><a href="/chat" data-track="footer-chat">Chat</a></li>
+<li><a href="/contributing" data-track="footer-contributing">Contributing</a></li>
+<li><a href="/code-of-conduct" data-track="footer-code-of-conduct">Code of conduct</a></li>
+</ul></div>
+<div class="footer__col"><h3>Legal</h3><ul>
+<li><a href="/privacy-policy" data-track="footer-privacy-policy">Privacy Policy</a></li>
+<li><a href="/terms-of-service" data-track="footer-terms-of-service">Terms of Service</a></li>
+<li><a href="/trademark-policy" data-track="footer-trademark-policy">Trademark policy</a></li>
+<li><a href="/licence" data-track="footer-licence">Licence</a></li>
+</ul></div>
+</div>
+<div class="social"><a href="https://social.example.test/chirp/tessel" aria-label="Tessel on chirp" rel="noopener"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M15.15 7.38C 16.87 22.30l 11.88 16.01Q 20.01 17.54C 11.40 6.61L 14.69 19.36C 15.51 5.94C 17.37 2.32L 12.64 8.27L 18.29 0.75a 22.88 3.87L 19.87 20.63z"/></svg></a><a href="https://social.example.test/photogrid/tessel" aria-label="Tessel on photogrid" rel="noopener"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M3.15 22.74Q 17.70 22.98a 23.81 16.05Q 13.90 14.63a 9.72 14.43l 9.94 10.70L 5.89 7.77L 13.47 15.08L 15.41 8.41a 7.06 10.02L 8.86 4.71l 15.56 1.21l 3.87 2.69z"/></svg></a><a href="https://social.example.test/vidtube/tessel" aria-label="Tessel on vidtube" rel="noopener"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M9.21 2.89a 22.70 12.40C 8.84 10.95a 10.46 15.59L 13.04 23.81l 11.15 5.56Q 3.59 19.47Q 21.21 2.17C 13.22 12.55Q 6.07 23.99L 21.49 16.17Q 20.68 6.66C 4.38 10.14L 14.45 18.54L 15.45 8.09z"/></svg></a><a href="https://social.example.test/linkboard/tessel" aria-label="Tessel on linkboard" rel="noopener"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M5.34 11.42L 10.37 14.43l 17.04 11.74C 14.56 14.45L 17.88 20.33L 12.52 15.97a 13.61 22.97L 11.15 18.32l 3.14 20.18a 11.82 20.06L 7.27 23.80C 4.55 23.55L 16.82 3.68z"/></svg></a><a href="https://social.example.test/feedline/tessel" aria-label="Tessel on feedline" rel="noopener"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path fill-rule="evenodd" clip-rule="evenodd" d="M11.54 15.11l 1.26 10.01l 13.11 1.45C 20.95 15.03C 12.03 23.91L 9.93 10.88Q 19.94 20.01C 20.01 8.19a 15.29 13.99Q 22.54 2.96z"/></svg></a></div>
+<p class="legal">&copy; 2026 Tessel Ltd. All rights reserved. <a href="/legal/privacy">Privacy Policy</a> &middot; <a href="/legal/terms">Terms of Service</a> &middot; <a href="/legal/cookies">Cookie Policy</a> &middot; <a href="/legal/accessibility">Accessibility</a></p>
+</footer>
+<script src="https://cdn.example.test/assets/vendor.8b21e0aa.js" defer></script>
+<script src="https://cdn.example.test/assets/app.5c0d77b2.js" defer></script>
+<script>
+(function () {
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (en) { if (en.isIntersecting) { en.target.src = en.target.dataset.src; io.unobserve(en.target); } });
+  }, { rootMargin: "200px" });
+  document.querySelectorAll("img[data-src]").forEach(function (img) { io.observe(img); });
+})();
+</script>
+</body>
+</html>

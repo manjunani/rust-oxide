@@ -1,6 +1,6 @@
 //! # Oxide Compress
 //!
-//! Token-compression primitives for the Rust Oxide Agent-Native OS. The crate
+//! Token-compression primitives for the Rust Oxide agent toolkit. The crate
 //! is designed to run as a WebAssembly (WASM) plugin inside the kernel's
 //! Layer 2 sandbox, but it also compiles natively so that it can be unit-tested
 //! and embedded directly inside other Rust crates.
@@ -8,8 +8,9 @@
 //! The crate exposes three primary functions:
 //!
 //! * [`select_fields`] — prune a JSON document down to a chosen set of fields.
-//! * [`strip_metadata`] — remove HTML tags, common boilerplate, and excessive
-//!   whitespace from arbitrary text.
+//! * [`strip_metadata`] — remove HTML tags, a short list of boilerplate
+//!   phrases, and excessive whitespace from arbitrary text. It is not an HTML
+//!   parser; see its "Known limits".
 //! * [`chunk_text`] — split text into bounded-length chunks while preserving
 //!   semantic boundaries (paragraphs → sentences → words).
 //!
@@ -92,9 +93,9 @@ fn prune_value(value: &Value, fields: &[&str]) -> Value {
 
 /// Boilerplate phrases removed by [`strip_metadata`].
 ///
-/// Comparisons are case-insensitive. The list is intentionally short and
-/// conservative; agents that need richer rules should provide their own
-/// post-processing.
+/// Comparisons are case-insensitive. The list is intentionally short; agents
+/// that need richer rules should provide their own post-processing. A phrase
+/// is removed wherever it occurs, including inside real content.
 const BOILERPLATE_PHRASES: &[&str] = &[
     "cookie policy",
     "privacy policy",
@@ -116,13 +117,48 @@ const BOILERPLATE_PHRASES: &[&str] = &[
 /// The algorithm is intentionally simple and dependency-free so that the
 /// resulting WASM artifact stays small:
 ///
+/// 0. Remove `<script>` and `<style>` elements and `<!-- -->` comments together
+///    with the text inside them. Only closed ones: an opening `<script>`,
+///    `<style>` or `<!--` with no matching close later in the input is left
+///    for step 1, which removes just the tag.
 /// 1. Walk the input once and copy non-tag characters into the output, where a
-///    tag is anything between `<` and `>` (incl. comments).
+///    tag is anything between `<` and the next `>` (incl. comments). A `<` only
+///    opens a tag when the next character is an ASCII letter, `/`, `!` or `?`,
+///    so a bare `<` in prose (`p95 < 400 ms`) is kept. A tag that is never
+///    closed by a `>` is kept as text.
 /// 2. Decode the most common HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
 ///    `&apos;`, `&nbsp;`).
-/// 3. Remove boilerplate phrases listed in [`BOILERPLATE_PHRASES`].
+/// 3. Remove a fixed list of boilerplate phrases, case-insensitively:
+///    "cookie policy", "privacy policy", "terms of service", "terms and
+///    conditions", "all rights reserved", "subscribe to our newsletter",
+///    "sign up for our newsletter", "click here to subscribe", "accept all
+///    cookies", "manage cookie preferences", `©` and `(c)`.
 /// 4. Collapse any run of whitespace (spaces, tabs, newlines) into a single
 ///    space and trim leading / trailing whitespace.
+///
+/// # Known limits
+///
+/// This is a tag stripper, not an HTML parser:
+///
+/// * `<script>` and `<style>` elements and comments are removed with their
+///   text (this includes JSON-LD blocks, so a value that appears only in
+///   JSON-LD is lost). Other non-content elements, such as `<noscript>`,
+///   `<template>` or inline `<svg>`, are not: only their tags go.
+/// * An unclosed `<script>`, `<style>` or comment is not removed, so HTML
+///   that was cut off inside a script keeps that partial script text. This
+///   is deliberate: dropping to the end of the input would delete the rest
+///   of a plain-text document that merely mentions `<script>`.
+/// * Plain text that mentions both an opening and a closing tag ("put it
+///   between `<script>` and `</script>`") loses the words in between.
+/// * Anything shaped like a tag is removed from plain text too: `<host>` in
+///   `ssh <user>@<host>`, or `<String>` in `Vec<String>`.
+/// * Boilerplate phrases are removed wherever they occur, so `retry(c)`
+///   becomes `retry` and "our privacy policy changed" loses two words.
+/// * Line breaks and indentation are collapsed, including inside code blocks,
+///   and a space is inserted where each tag was (`<b>x</b>,` → `x ,`).
+///
+/// Measured before/after sizes on sample inputs are in
+/// `docs/compress-benchmarks.md` in the repository.
 ///
 /// # Example
 /// ```
@@ -131,27 +167,105 @@ const BOILERPLATE_PHRASES: &[&str] = &[
 /// assert_eq!(strip_metadata(html), "Hello World .");
 /// ```
 pub fn strip_metadata(text: &str) -> String {
-    let de_tagged = strip_tags(text);
+    let without_raw = drop_non_content_elements(text);
+    let de_tagged = strip_tags(&without_raw);
     let decoded = decode_entities(&de_tagged);
     let de_boiler = strip_boilerplate(&decoded);
     collapse_whitespace(&de_boiler)
 }
 
+/// Remove whole `<script>` and `<style>` elements and `<!-- -->` comments,
+/// including the text inside them. That text is code, CSS or structured
+/// data, never page content, and on real pages it is most of the bytes.
+///
+/// An element or comment that is never closed is left alone. A browser
+/// would let it run to the end of the input, but this function is also fed
+/// plain text and Markdown, where a sentence that mentions `<script>` must
+/// not delete the rest of the document. `strip_tags` then removes the
+/// opening tag only.
+fn drop_non_content_elements(input: &str) -> String {
+    // ASCII lower-casing keeps every byte offset, so offsets found in
+    // `lower` are valid in `input`.
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let Some(found) = lower[pos..].find('<') else {
+            break;
+        };
+        let start = pos + found;
+        let rest = &lower[start..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").map(|i| start + i + 3)
+        } else {
+            ["script", "style"].iter().find_map(|name| {
+                let after = rest.strip_prefix('<')?.strip_prefix(name)?;
+                // `<scripture>` and `<styles>` are not these elements.
+                if !after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+                    return None;
+                }
+                let close = format!("</{name}");
+                let close_at = start + rest.find(&close)?;
+                let gt = lower[close_at..].find('>')?;
+                Some(close_at + gt + 1)
+            })
+        };
+        match end {
+            Some(end) => {
+                out.push_str(&input[pos..start]);
+                out.push(' ');
+                pos = end;
+            }
+            None => {
+                out.push_str(&input[pos..=start]);
+                pos = start + 1;
+            }
+        }
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
 fn strip_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
-    for ch in input.chars() {
+    // Text of the tag being skipped, kept so it can be restored if the tag
+    // never closes.
+    let mut pending = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '<' => in_tag = true,
+            // Only treat `<` as the start of a tag when it is followed by
+            // something a tag can start with. A bare `<` in prose or a table
+            // (`p95 < 400 ms`) is content; treating it as a tag would drop
+            // everything up to the next `>`, however far away that is.
+            '<' if !in_tag => {
+                let starts_tag = chars.peek().is_some_and(|next| {
+                    next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?')
+                });
+                if starts_tag {
+                    in_tag = true;
+                    pending.clear();
+                    pending.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            }
             '>' if in_tag => {
                 in_tag = false;
+                pending.clear();
                 // Treat the closing `>` as a soft boundary so adjacent words
                 // don't get glued together (e.g. `<b>foo</b>bar` → `foo bar`).
                 out.push(' ');
             }
-            _ if in_tag => {}
+            _ if in_tag => pending.push(ch),
             _ => out.push(ch),
         }
+    }
+    // A `<` that looked like a tag start but never met a `>` was not a tag.
+    // Keep its text instead of dropping the rest of the input.
+    if in_tag {
+        out.push_str(&pending);
     }
     out
 }
@@ -159,9 +273,10 @@ fn strip_tags(input: &str) -> String {
 fn decode_entities(input: &str) -> String {
     // A tiny table of the entities you actually hit in scraped content.
     // Anything else is left intact — better than a wrong substitution.
+    // `&amp;` is decoded last so that escaped entity text is decoded once
+    // only (`&amp;lt;` → `&lt;`, not `<`).
     const ENTITIES: &[(&str, &str)] = &[
         ("&nbsp;", " "),
-        ("&amp;", "&"),
         ("&lt;", "<"),
         ("&gt;", ">"),
         ("&quot;", "\""),
@@ -171,6 +286,7 @@ fn decode_entities(input: &str) -> String {
         ("&mdash;", "—"),
         ("&ndash;", "–"),
         ("&hellip;", "…"),
+        ("&amp;", "&"),
     ];
     let mut out = input.to_string();
     for (from, to) in ENTITIES {
@@ -436,6 +552,49 @@ mod tests {
     // ---- select_fields ----
 
     #[test]
+    fn strip_metadata_drops_script_style_and_comments_with_their_text() {
+        let html =
+            "<p>Price: 42</p><script type=\"application/ld+json\">{\"a\": \"b > c\"}</script>\
+                    <STYLE>.x > .y { color: red }</STYLE><!-- a > b --><p>Kept</p>";
+        assert_eq!(strip_metadata(html), "Price: 42 Kept");
+    }
+
+    #[test]
+    fn strip_metadata_keeps_lookalike_elements_and_handles_unclosed() {
+        assert_eq!(
+            strip_metadata("<scripture>Psalm</scripture> <styles>x</styles>"),
+            "Psalm x"
+        );
+        // Unclosed elements and comments are not dropped to the end of the
+        // input: plain text that mentions a tag must keep what follows.
+        assert_eq!(
+            strip_metadata("before <script>var a = 1;"),
+            "before var a = 1;"
+        );
+        assert_eq!(
+            strip_metadata("Put the <script> tag last. Then reload."),
+            "Put the tag last. Then reload."
+        );
+        assert_eq!(
+            strip_metadata("Avoid inline <style> blocks. Use the stylesheet."),
+            "Avoid inline blocks. Use the stylesheet."
+        );
+        assert_eq!(
+            strip_metadata("before <!-- never closed"),
+            "before <!-- never closed"
+        );
+        // A tag-like `<` with no `>` anywhere after it is text.
+        assert_eq!(strip_metadata("see <b and the rest"), "see <b and the rest");
+        // A closing tag with no `>` does not count as a close.
+        assert_eq!(strip_metadata("a <script>x</script"), "a x</script");
+        assert_eq!(strip_metadata("a < b and <b>c</b>"), "a < b and c");
+        assert_eq!(
+            strip_metadata("naïve <style>p{}</style> café"),
+            "naïve café"
+        );
+    }
+
+    #[test]
     fn select_fields_keeps_only_listed_keys() {
         let input = r#"{"id":1,"name":"alice","secret":"hush","age":30}"#;
         let out = select_fields(input, &["id", "name"]);
@@ -511,6 +670,28 @@ mod tests {
     fn strip_metadata_keeps_unicode_intact() {
         let s = "<p>café — résumé</p>";
         assert_eq!(strip_metadata(s), "café — résumé");
+    }
+
+    #[test]
+    fn strip_metadata_keeps_a_bare_less_than_sign() {
+        // Before this was fixed, everything from `<` to the next `>` was
+        // dropped, however far apart they were.
+        let s = "Alert if p95 < 400 ms.\n\n> quoted line\n\n1 <2 and 3<= 4";
+        assert_eq!(
+            strip_metadata(s),
+            "Alert if p95 < 400 ms. > quoted line 1 <2 and 3<= 4"
+        );
+        // Real tags, closing tags, comments and doctypes still go.
+        let html = "<!DOCTYPE html><p>a</p><!-- x --><?xml version=\"1.0\"?>b";
+        assert_eq!(strip_metadata(html), "a b");
+    }
+
+    #[test]
+    fn strip_metadata_decodes_escaped_entities_once() {
+        assert_eq!(
+            strip_metadata("Write &amp;lt; to show &lt;"),
+            "Write &lt; to show <"
+        );
     }
 
     // ---- chunk_text ----

@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package demo.shapes.v1;
+
+import "common/types.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_package = "com.example.shapes";
+
+// An order with every field shape the generator supports.
+message Order {
+  option deprecated = false;
+
+  // Nested message.
+  message Line {
+    string sku = 1;
+    uint32 quantity = 2;
+    demo.common.Money price = 3;
+
+    // Doubly nested enum.
+    enum Kind {
+      KIND_UNSPECIFIED = 0;
+      KIND_GOODS = 1;
+      KIND_SERVICE = 2;
+    }
+    Kind kind = 4;
+  }
+
+  // Nested enum.
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_OPEN = 1;
+    STATUS_PAID = 2;
+  }
+
+  string id = 1;
+  repeated Line lines = 2;
+  Status status = 3;
+  map<string, string> labels = 4;
+  map<int32, Line> lines_by_slot = 5;
+  optional string note = 6;
+  google.protobuf.Timestamp created_at = 7;
+  demo.common.Region region = 8;
+  bytes signature = 9;
+
+  // How the order is paid.
+  oneof payment {
+    string card_token = 10;
+    demo.common.Money cash = 11;
+    Line voucher = 12;
+  }
+
+  reserved 20, 21;
+  reserved "legacy_total";
+
+  // A keyword as a field name.
+  string type = 13;
+  Order parent = 14;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+message ListOrdersRequest {
+  int32 page_size = 1;
+}
+
+// Order storage.
+service Orders {
+  option deprecated = false;
+
+  // Fetch one order.
+  rpc GetOrder (GetOrderRequest) returns (Order);
+  // Stream every order.
+  rpc ListOrders (ListOrdersRequest) returns (stream Order);
+  // Upload many orders, get one total.
+  rpc ImportOrders (stream Order) returns (demo.common.Money);
+  // Two-way sync.
+  rpc SyncOrders (stream Order) returns (stream Order);
+  // Request and response types from imported files.
+  rpc Ping (google.protobuf.Empty) returns (google.protobuf.Empty);
+}
+
+// A second service with a method name the first one already uses.
+service Admin {
+  rpc GetOrder (GetOrderRequest) returns (Order);
+}

@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "LLM client + prompt templates + self-healing dispatcher for Rust Oxide. Talks to any OpenAI-compatible chat-completions endpoint and powers the AI-feedback loop for oxide-browser-sh."
+description = "LLM client + prompt templates + self-healing dispatcher for Rust Oxide. Talks to any OpenAI-compatible chat-completions endpoint or the Anthropic Messages API and powers the AI-feedback loop for oxide-browser-sh."
 
 [lib]
 name = "oxide_llm_orchestrator"

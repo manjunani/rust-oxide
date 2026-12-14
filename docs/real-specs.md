@@ -1,0 +1,137 @@
+# oxide-gen on real public specs
+
+`oxide-gen` is run on large public API specs and every generated crate is
+type-checked with `cargo check`. This page records what was observed. It
+proves that the generated crates compile. It does not prove that the
+generated clients make correct calls against the live services; nothing here
+talks to a real API.
+
+## How to run
+
+```bash
+bash scripts/real-specs.sh
+```
+
+The script downloads each spec from a URL pinned to a commit, runs
+`cargo run -p oxide-gen` on it, runs `cargo check` on the generated crate,
+prints a pass/fail table and exits non-zero if a required spec fails. All
+builds share one `CARGO_TARGET_DIR`.
+
+- `REAL_SPECS_WORK_DIR`: where downloads, generated crates and logs go.
+  Default: a new temp directory that is removed on exit.
+- `CARGO_TARGET_DIR`: the shared build directory. Default:
+  `$REAL_SPECS_WORK_DIR/target`.
+
+- `REAL_SPECS_JOBS`: parallel `rustc` jobs per build. Default: 2.
+- `REAL_SPECS_TIMEOUT`: seconds allowed for one `cargo check`. Default: 1800.
+  Applied only where the `timeout` command exists (not on stock macOS).
+
+Specs are built one at a time at the lowest CPU priority (`nice -n 19`).
+Needs network access, `curl` and a Rust toolchain. No `protoc` is needed.
+
+The run is heavy and is meant for CI, not a laptop: the Stripe, GitHub REST
+and GitHub GraphQL crates are 25,000 to 60,000 lines each. On the
+development Mac one `cargo check` of each took several minutes, and the
+final GitHub REST crate was stopped after 21 minutes without finishing.
+
+CI: `.github/workflows/real-specs.yml` runs the script on manual dispatch and
+once a week. It does not run on pushes or pull requests.
+
+## Results
+
+Observed on 2026-12-14, macOS (Apple silicon), Rust 1.95.0. Commits are the
+ones pinned in `scripts/real-specs.sh`.
+
+| Spec | Kind | Size | Generated | `cargo check` | Generated crate |
+|---|---|---|---|---|---|
+| Swagger Petstore v3 (`swagger-api/swagger-petstore`) | OpenAPI 3.0 | 23 KB | yes | pass | 19 operations, 6 structs |
+| Twilio API v2010 (`twilio/twilio-oai`) | OpenAPI 3.0 | 1.9 MB | yes | pass | 197 operations, 83 structs, 67 enums |
+| Stripe (`stripe/openapi`, `spec3.json`) | OpenAPI 3.0 | 8.3 MB | yes | pass | 612 operations, 1,534 structs |
+| GitHub REST (`github/rest-api-description`) | OpenAPI 3.0 | 14.6 MB | yes | not finished locally (see note 1) | 1,295 operations, 904 structs, 28 enums |
+| GitHub GraphQL schema (`octokit/graphql-schema`) | GraphQL SDL | 1.5 MB | yes | pass (see note 2) | 317 operations, 1,532 structs, 273 enums |
+| Google Pub/Sub (`googleapis`, `google/pubsub/v1/pubsub.proto`) | proto3, 9 imports | 122 KB | yes | pass (see note 2) | 25 RPCs, 108 message and enum types |
+| Google long-running operations (`googleapis`, `google/longrunning/operations.proto`) | proto3, imports | 11 KB | yes | pass (see note 2) | 5 RPCs, 12 types |
+
+The script also builds three fixtures from `crates/oxide-gen/tests/fixtures/`
+that only a real build can prove: `shapes.proto` (oneof, map, nested types,
+an import, well-known types, all four streaming modes), `legacy.proto`
+(proto2 with a group and an extension) and `keywords.proto` (Rust keywords
+and names such as `Option`, `Client`, `Self` as protobuf names). All three
+generated and passed `cargo check` when built by hand (same caveat as note
+2).
+
+Notes on how each result was observed:
+
+1. GitHub REST: generated; `cargo check` was not finished locally after 21
+   minutes (the crate is too large for a laptop run) and is left to the CI
+   workflow. An earlier build of the generator, from before `$ref`
+   parameters, request bodies and responses were resolved, produced a
+   smaller GitHub crate that passed `cargo check` in about 5 minutes. The
+   crate from the final generator is **not verified** to compile.
+2. These passed `cargo check` when the same generator command the script
+   uses was run by hand, before the last two generator changes (`$ref`
+   resolution, which only affects OpenAPI, and a fix for spec types named
+   `Option`, `Vec` or `Box`). They were not rebuilt afterwards.
+
+Petstore, Twilio and Stripe passed inside a run of `scripts/real-specs.sh`
+with the final generator. No complete run of the script has finished yet:
+the one local run was stopped during the GitHub REST check. The first CI run
+of the workflow is the first full result; update this page from its table.
+
+No spec is known to fail, so the script has no `known-failing` entries.
+If GitHub REST fails or times out in CI, move it to `known-failing` in the
+script with the reason and record it here.
+
+## What was skipped or fell back
+
+These are per kind; the numbers are from the specs above.
+
+**OpenAPI**
+
+- Request bodies that are not JSON (form, multipart, binary) are left out of
+  the generated method. This is every one of Stripe's 612 operations (Stripe
+  takes form-encoded bodies), 62 of Twilio's 197 and 2 of GitHub's 1,295. The
+  generated Stripe and Twilio methods can therefore not send a body.
+- `oneOf`, `anyOf`, `allOf` and inline (unnamed) object schemas become
+  `serde_json::Value`. Counted as struct fields typed `serde_json::Value`:
+  952 in Stripe, 604 in GitHub REST, 41 in Twilio.
+- A response without a JSON schema gives a method that returns
+  `serde_json::Value` (150 methods in Stripe, 508 in GitHub REST, 93 in
+  Twilio, 6 in Petstore).
+- A `$ref` to a schema that does not exist becomes `serde_json::Value`.
+- Query, header and path parameters that are lists, enums or objects are
+  turned into text through `serde_json` (a list repeats the query key; in a
+  header or path the items are joined with commas). The OpenAPI `style` and
+  `explode` settings are not read.
+- Names that clash after conversion to Rust get a number: parameters
+  (`StartTime`, `StartTime<`, `StartTime>` in Twilio become `start_time`,
+  `start_time_2`, `start_time_3`), struct fields (`+1` and `-1` in GitHub),
+  operations, types and enum variants. A parameter named like a local
+  variable of the generated method (`url`, `req`, `query`, ...) is renamed
+  the same way; the name sent to the server does not change.
+- OpenAPI 2.0 (Swagger) and 3.1 documents are not supported; none is in the
+  list.
+
+**GraphQL**
+
+- Interfaces (50 in the GitHub schema) become structs with the shared fields;
+  which concrete type a value has is not represented.
+- Unions (49) and custom scalars (14) become `serde_json::Value` aliases.
+- Fields on a reference cycle (`User` → `Repository` → `User`) are boxed.
+- Directives, `schema` blocks and type extensions are ignored.
+- The generated query text asks for the top-level field only (no selection
+  set) and writes Rust type names where GraphQL type names belong. This is
+  an older limitation of the generator, it does not stop the crate from
+  compiling, and it was not changed here.
+
+**Protocol Buffers**
+
+- `oneof`: each member is an optional field in the IR. The compiled `prost`
+  types in the generated crate keep the real `oneof` enum.
+- Nested types are flattened in the IR (`PubsubMessage.AttributesEntry`
+  style names such as `OrderLine`) and re-exported under that name.
+- Custom options (`google.api.http`, resource annotations) and proto2
+  extensions are not represented.
+- The generated types derive `serde` traits, including the well-known types
+  (`Timestamp`, `Duration`, `Struct`). Their JSON form is the plain field
+  layout, not the canonical protobuf JSON mapping.

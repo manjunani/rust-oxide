@@ -1,0 +1,42 @@
+syntax = "proto3";
+package crate.self.type;
+
+// first line
+// ```
+// pwned_doctest();
+// ```
+//     pwned_indented_doctest();
+message Self {
+  string self = 1;
+  string type = 2;
+  repeated bytes fn = 3;
+  Option option = 4;
+  map<string, Vec> vec = 5;
+  oneof match {
+    String string = 6;
+    Client client = 7;
+  }
+  message Box { string super = 1; }
+  Box box = 8;
+}
+message Option {}
+message Client {}
+message String {}
+message Command { string cli = 1; }
+enum Vec {
+  async = 0;
+  r = 2;
+}
+
+service self {
+  // ```
+  // pwned_doctest();
+  // ```
+  rpc self (stream Self) returns (stream Self);
+  rpc Fn (Self) returns (Client);
+  rpc type (String) returns (Option);
+  rpc Command (Command) returns (stream Command);
+}
+service echo_service {
+  rpc Fn (stream Self) returns (Self.Box);
+}

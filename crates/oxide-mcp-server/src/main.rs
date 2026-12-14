@@ -1,10 +1,11 @@
 //! `oxide-mcp-server` binary — stdio MCP server.
 //!
-//! By default the binary starts with an empty tool registry. CLI tools can be
-//! registered ahead of time by setting the `OXIDE_MCP_TOOLS` environment
-//! variable to a JSON file describing the tools (see the README); the binary
-//! is also designed to be embedded by other Rust Oxide processes that build
-//! their own registry programmatically.
+//! The binary starts with an empty tool registry: it answers the protocol
+//! (`initialize`, `ping`, `tools/list`, `server/discover`) but offers no
+//! tools. To serve tools, embed the library and build a
+//! [`ToolRegistry`] in code (see `examples/stdio_demo.rs`).
+//!
+//! Only JSON-RPC messages go to stdout; logs go to stderr.
 
 use oxide_mcp_server::{McpServer, ToolRegistry};
 use tokio::io::BufReader;

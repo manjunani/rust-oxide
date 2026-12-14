@@ -1,0 +1,37 @@
+syntax = "proto2";
+
+package demo.legacy;
+
+// A proto2 file: required and optional fields, defaults, a group and an
+// extension range.
+message Record {
+  required string id = 1;
+  optional int32 count = 2 [default = 7];
+  repeated string tags = 3;
+  optional Level level = 4 [default = LEVEL_LOW];
+
+  optional group Meta = 5 {
+    optional string author = 1;
+  }
+
+  required Inner inner = 6;
+
+  message Inner {
+    optional bool flag = 1;
+  }
+
+  extensions 100 to 199;
+}
+
+enum Level {
+  LEVEL_LOW = 0;
+  LEVEL_HIGH = 1;
+}
+
+extend Record {
+  optional string comment = 100;
+}
+
+service Records {
+  rpc Put (Record) returns (Record);
+}

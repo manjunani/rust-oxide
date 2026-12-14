@@ -143,6 +143,11 @@ let client: Arc<dyn LlmClient> = Arc::new(MockLlmClient::single("short."));
 //     OpenAiClient::new("https://api.openai.com", Some(std::env::var("OPENAI_API_KEY")?), "gpt-4o-mini")?
 // );
 
+// Or the native Anthropic Messages API (reads ANTHROPIC_API_KEY when no key is set):
+// let client: Arc<dyn LlmClient> = Arc::new(
+//     oxide_llm_orchestrator::AnthropicClient::builder().build()?
+// );
+
 let summarizer = Summarizer::new(client.clone(), "gpt-4o-mini");
 let summary = summarizer
     .summarize("a very long article about ...", 60, None)
@@ -234,7 +239,7 @@ For cross-host, swap `LocalMesh::new()` for `TcpMesh::serve(addr)` on the listen
 
 * **It is not a runtime / daemon.** Nothing listens by default. You build a Rust binary, you call the APIs.
 * **It does not provide a web UI.** All output is JSON, Markdown, or stdout.
-* **It does not ship a managed LLM.** Bring your own OpenAI-compatible endpoint.
+* **It does not ship a managed LLM.** Bring your own OpenAI-compatible endpoint or Anthropic API key.
 * **It does not enforce auth/authz by default.** The default kernel bus and the plain TCP mesh assume a trusted local context. A guarded bus (`MessageBus::guarded()`), mutual TLS on the mesh and a bearer token on the MCP network transports exist but are opt-in. The MCP network transports bind to loopback and check `Origin` by default.
 * **It does not sandbox anything at the OS level.** Generated CLIs and MCP `CliTool`s run with the file and network rights of the user who started them (the environment is cleared to a small allowlist, and output and run time are capped).
 * **It does not promise zero-downtime upgrades**, hot module reload, or graceful crash recovery — modules are registered programmatically and restart by re-running the host binary.

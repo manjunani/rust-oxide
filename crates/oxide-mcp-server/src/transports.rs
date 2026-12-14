@@ -1,10 +1,16 @@
-//! Optional network transports for [`McpServer`]: SSE and WebSocket.
+//! Optional network transports for [`crate::server::McpServer`]:
+//! SSE and WebSocket.
 //!
 //! Enable via Cargo features:
-//! * `sse` — HTTP + Server-Sent Events transport (MCP 2024-11-05 §4.2).
-//! * `websocket` — WebSocket transport.
+//! * `sse` — HTTP + Server-Sent Events transport as defined by MCP
+//!   2024-11-05. Later revisions deprecate it in favour of "Streamable
+//!   HTTP", which this crate does not implement (see
+//!   `docs/mcp-conformance.md`).
+//! * `websocket` — WebSocket transport. Not a transport the MCP
+//!   specification defines; one JSON-RPC message per text frame.
 //!
-//! Both transports share the purely-functional [`McpServer::handle_line`] core.
+//! Both transports share the purely-functional
+//! [`crate::server::McpServer::handle_line`] core.
 //!
 //! # Access control
 //!
@@ -28,6 +34,13 @@
 //! Without a token, any local process can still call tools; the `Origin`
 //! rule only keeps web pages out. Neither transport does TLS, so a token
 //! sent to a non-loopback address travels in clear text.
+
+// `TransportOptions` only exists with a transport feature, so the links
+// above cannot resolve in a build without one.
+#![cfg_attr(
+    not(any(feature = "sse", feature = "websocket")),
+    allow(rustdoc::broken_intra_doc_links)
+)]
 
 #[cfg(any(feature = "sse", feature = "websocket"))]
 use std::sync::Arc;

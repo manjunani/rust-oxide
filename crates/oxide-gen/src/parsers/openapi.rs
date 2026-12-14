@@ -2,15 +2,17 @@
 //!
 //! Translates an OpenAPI document (JSON or YAML) into our [`ApiSpec`] IR. The
 //! parser intentionally covers the common case — primitive types, simple
-//! object schemas, top-level `$ref`s, and basic operation parameters/bodies.
-//! Anything more exotic (`oneOf`/`anyOf`, polymorphism, nested anonymous
-//! schemas) degrades to `serde_json::Value` so the generated crate still
-//! compiles.
+//! object schemas, `$ref`s to component schemas, parameters, request bodies
+//! and responses, and JSON request and response bodies.
+//! Anything more exotic (`oneOf`/`anyOf`/`allOf`, polymorphism, nested
+//! anonymous object schemas) degrades to `serde_json::Value` so the
+//! generated crate still compiles. Request bodies that are not JSON (form,
+//! multipart, binary) are left out of the generated method.
 
 use openapiv3::{
-    ArrayType, IntegerFormat, NumberFormat, ObjectType, OpenAPI, Operation as OpenApiOp, Parameter,
-    ParameterSchemaOrContent, PathItem, ReferenceOr, Schema, SchemaKind, StatusCode,
-    Type as SchemaType, VariantOrUnknownOrEmpty,
+    ArrayType, Components, IntegerFormat, MediaType, NumberFormat, ObjectType, OpenAPI,
+    Operation as OpenApiOp, Parameter, ParameterSchemaOrContent, PathItem, ReferenceOr, Schema,
+    SchemaKind, StatusCode, Type as SchemaType, VariantOrUnknownOrEmpty,
 };
 
 use crate::error::Result;
@@ -51,7 +53,7 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         let ReferenceOr::Item(item) = item_ref else {
             continue;
         };
-        collect_operations(path, item, &mut operations);
+        collect_operations(path, item, api.components.as_ref(), &mut operations);
     }
 
     Ok(ApiSpec {
@@ -64,6 +66,7 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         types,
         operations,
         raw_spec: None,
+        proto: None,
     })
 }
 
@@ -236,7 +239,12 @@ fn reference_name(reference: &str) -> String {
 // Paths → Operation
 // ---------------------------------------------------------------------------
 
-fn collect_operations(path: &str, item: &PathItem, out: &mut Vec<Operation>) {
+fn collect_operations(
+    path: &str,
+    item: &PathItem,
+    components: Option<&Components>,
+    out: &mut Vec<Operation>,
+) {
     let entries = [
         (HttpMethod::Get, item.get.as_ref()),
         (HttpMethod::Post, item.post.as_ref()),
@@ -248,12 +256,71 @@ fn collect_operations(path: &str, item: &PathItem, out: &mut Vec<Operation>) {
     ];
     for (method, op_opt) in entries {
         if let Some(op) = op_opt {
-            out.push(build_operation(path, method, op));
+            out.push(build_operation(
+                path,
+                method,
+                op,
+                &item.parameters,
+                components,
+            ));
         }
     }
 }
 
-fn build_operation(path: &str, method: HttpMethod, op: &OpenApiOp) -> Operation {
+/// Last segment of a `#/components/<section>/<name>` reference.
+fn component_key<'a>(reference: &'a str, section: &str) -> Option<&'a str> {
+    reference
+        .strip_prefix("#/components/")?
+        .strip_prefix(section)?
+        .strip_prefix('/')
+}
+
+/// Follow `$ref`s into one section of `components` (a reference may point
+/// at another reference). `None` when the target does not exist.
+fn resolve<'a, T>(
+    mut item: &'a ReferenceOr<T>,
+    section: &str,
+    lookup: impl Fn(&str) -> Option<&'a ReferenceOr<T>>,
+) -> Option<&'a T> {
+    for _ in 0..8 {
+        match item {
+            ReferenceOr::Item(value) => return Some(value),
+            ReferenceOr::Reference { reference } => {
+                item = lookup(component_key(reference, section)?)?;
+            }
+        }
+    }
+    None
+}
+
+/// The schema of a JSON body: `application/json` first, then any other
+/// JSON media type (`application/vnd.github+json`, …).
+fn json_media<'a, I>(content: I) -> Option<&'a MediaType>
+where
+    I: IntoIterator<Item = (&'a String, &'a MediaType)> + Copy,
+{
+    let find = |exact: bool| {
+        content
+            .into_iter()
+            .find(|(name, _)| {
+                if exact {
+                    name.as_str() == "application/json"
+                } else {
+                    name.to_ascii_lowercase().contains("json")
+                }
+            })
+            .map(|(_, media)| media)
+    };
+    find(true).or_else(|| find(false))
+}
+
+fn build_operation(
+    path: &str,
+    method: HttpMethod,
+    op: &OpenApiOp,
+    path_parameters: &[ReferenceOr<Parameter>],
+    components: Option<&Components>,
+) -> Operation {
     let original_id = op
         .operation_id
         .clone()
@@ -261,17 +328,33 @@ fn build_operation(path: &str, method: HttpMethod, op: &OpenApiOp) -> Operation 
     let id = snake_ident(&original_id);
     let description = op.summary.clone().or_else(|| op.description.clone());
 
-    let mut params = Vec::new();
-    for p in &op.parameters {
-        if let ReferenceOr::Item(parameter) = p {
-            if let Some(param) = parameter_to_ir(parameter) {
+    // Parameters of the operation, then those of the path item that the
+    // operation does not override (same name and location).
+    let mut params: Vec<Param> = Vec::new();
+    for p in op.parameters.iter().chain(path_parameters) {
+        let Some(parameter) = resolve(p, "parameters", |key| components?.parameters.get(key))
+        else {
+            continue;
+        };
+        if let Some(param) = parameter_to_ir(parameter) {
+            let duplicate = params
+                .iter()
+                .any(|q| q.original_name == param.original_name && q.location == param.location);
+            if !duplicate {
                 params.push(param);
             }
         }
     }
 
-    if let Some(ReferenceOr::Item(body)) = op.request_body.as_ref() {
-        if let Some(json) = body.content.get("application/json") {
+    let body = op.request_body.as_ref().and_then(|b| {
+        resolve(b, "requestBodies", |key| {
+            components?.request_bodies.get(key)
+        })
+    });
+    if let Some(body) = body {
+        // Only JSON bodies are supported; form and binary bodies are left
+        // out of the generated method.
+        if let Some(json) = json_media(&body.content) {
             let rust_type = json
                 .schema
                 .as_ref()
@@ -291,7 +374,7 @@ fn build_operation(path: &str, method: HttpMethod, op: &OpenApiOp) -> Operation 
         }
     }
 
-    let return_type = response_type(op).unwrap_or_else(|| "serde_json::Value".into());
+    let return_type = response_type(op, components).unwrap_or_else(|| "serde_json::Value".into());
 
     Operation {
         id,
@@ -339,7 +422,7 @@ fn parameter_to_ir(parameter: &Parameter) -> Option<Param> {
     })
 }
 
-fn response_type(op: &OpenApiOp) -> Option<String> {
+fn response_type(op: &OpenApiOp, components: Option<&Components>) -> Option<String> {
     // Prefer a 2xx response, falling back to default.
     let candidate = op
         .responses
@@ -351,12 +434,10 @@ fn response_type(op: &OpenApiOp) -> Option<String> {
         })
         .or_else(|| op.responses.responses.iter().next())?;
 
-    let resp = match candidate.1 {
-        ReferenceOr::Item(r) => r,
-        ReferenceOr::Reference { .. } => return Some("serde_json::Value".into()),
-    };
-
-    let json = resp.content.get("application/json")?;
+    let resp = resolve(candidate.1, "responses", |key| {
+        components?.responses.get(key)
+    })?;
+    let json = json_media(&resp.content)?;
     let schema = json.schema.as_ref()?;
     Some(match schema {
         ReferenceOr::Reference { reference } => reference_name(reference),

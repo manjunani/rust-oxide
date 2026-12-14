@@ -1,14 +1,16 @@
 //! # `oxide-mcp-server` — MCP server for Rust Oxide
 //!
-//! Implements a stdio JSON-RPC 2.0 server that adheres to the
-//! [Model Context Protocol](https://modelcontextprotocol.io) and exposes two
-//! flavours of tools:
+//! Implements a stdio JSON-RPC 2.0 server for the
+//! [Model Context Protocol](https://modelcontextprotocol.io) (revisions
+//! `2024-11-05` to `2026-07-28`, tools only; what was checked and what is
+//! missing is listed in `docs/mcp-conformance.md`) and exposes two flavours
+//! of tools:
 //!
-//! * [`CliTool`](tool::CliTool) — wraps an `oxide-gen` generated CLI binary
+//! * [`CliTool`] — wraps an `oxide-gen` generated CLI binary
 //!   (or any subprocess) and forwards arguments derived from the JSON-RPC
 //!   request.
-//! * [`BusTool`](tool::BusTool) — dispatches the call through an attached
-//!   [`oxide_k::bus::MessageBus`], so browser actions ([`oxide-browser-sh`])
+//! * [`BusTool`] — dispatches the call through an attached
+//!   [`oxide_k::bus::MessageBus`], so browser actions (`oxide-browser-sh`)
 //!   and any other kernel-resident module can be invoked from MCP clients.
 //!
 //! The transport (stdio loop in `main.rs`) is a thin wrapper around the
@@ -18,12 +20,12 @@
 //!
 //! # Security
 //!
-//! * **No OS sandbox.** A [`CliTool`](tool::CliTool) child runs with the
+//! * **No OS sandbox.** A [`CliTool`] child runs with the
 //!   server's user, files and network. It gets a cleared environment plus a
 //!   short allow-list, an optional working directory, a timeout that kills
 //!   it, capped output, and flags built only from keys in its input schema.
 //!   See the [`tool`] module docs.
-//! * [`ToolRegistry::load_dir`](tool::ToolRegistry::load_dir) registers
+//! * [`ToolRegistry::load_dir`] registers
 //!   programs found under a directory: only use it on folders you trust.
 //! * The optional network transports (features `sse`, `websocket`) bind to
 //!   loopback only, refuse non-loopback `Origin` headers and can require a
