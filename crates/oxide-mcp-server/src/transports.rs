@@ -815,7 +815,7 @@ async fn serve_websocket<S>(
                     Ok(Message::Text(text)) => {
                         let line: &str = &text;
                         if let Some(response) = server.handle_line(line).await {
-                            if let Err(e) = sink.send(Message::Text(response)).await {
+                            if let Err(e) = sink.send(Message::Text(response.into())).await {
                                 tracing::warn!(%peer_addr, "ws send error: {e}");
                                 break;
                             }
@@ -901,7 +901,7 @@ mod tests {
         let (mut sink, mut source) = ws.split();
 
         sink.send(Message::Text(
-            r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#.into(),
         ))
         .await
         .unwrap();
@@ -945,7 +945,9 @@ mod tests {
             "id": 2,
             "params": { "name": "echo", "arguments": { "ping": "pong" } }
         });
-        sink.send(Message::Text(req.to_string())).await.unwrap();
+        sink.send(Message::Text(req.to_string().into()))
+            .await
+            .unwrap();
 
         let msg = source.next().await.unwrap().unwrap();
         if let Message::Text(text) = msg {
@@ -1770,7 +1772,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let server = super::tls_server_config(
             cert.cert.pem().as_bytes(),
-            cert.key_pair.serialize_pem().as_bytes(),
+            cert.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -1810,7 +1812,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (c, k) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
         std::fs::write(&c, cert.cert.pem()).unwrap();
-        std::fs::write(&k, cert.key_pair.serialize_pem()).unwrap();
+        std::fs::write(&k, cert.signing_key.serialize_pem()).unwrap();
         let opts = TransportOptions::new().tls_pem_files(&c, &k).unwrap();
         assert!(opts.tls_enabled());
         assert!(TransportOptions::new()
@@ -1877,7 +1879,7 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 101);
         let (mut sink, mut source) = ws.split();
         sink.send(Message::Text(
-            r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","method":"initialize","id":1}"#.into(),
         ))
         .await
         .unwrap();

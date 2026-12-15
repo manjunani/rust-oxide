@@ -10,11 +10,14 @@ section before quoting any of them.
 ```bash
 cargo run -p oxide-compress --example token_report   # prints the tables below
 cargo test -p oxide-compress --test token_report     # checks the invariants
+cargo run -p oxide-compress --example token_count    # real-tokenizer counts
 ```
 
 - Samples: `crates/oxide-compress/examples/samples/`
 - Measurement code: `crates/oxide-compress/examples/token_report/report.rs`
-  (the example and the test both include this one file)
+  (the examples and the test all include this one file)
+- Real-tokenizer counts: `crates/oxide-compress/examples/token_count.rs`,
+  using `tiktoken-rs` (a dev-dependency only)
 
 The output is deterministic: no network, no clock, no randomness.
 
@@ -55,7 +58,8 @@ and "Pieces" is the number of chunks.
 
 ## Token estimate: method and limits
 
-No model tokenizer is used. Two estimates are reported, and both are
+The main table below uses no model tokenizer (real-tokenizer counts are in
+their own section further down). Two estimates are reported, and both are
 **estimates, not token counts**:
 
 - **Estimate A (chars/4):** characters divided by 4, rounded up. A common rule
@@ -136,6 +140,45 @@ None.
 | HTML cut off inside a script | `<p>Intro</p><script>var cfg = {a: 1,` | `Intro var cfg = {a: 1,` |
 | escaped entity text | `Write &amp;lt; to show &lt;` | `Write &lt; to show <` |
 | `select_fields` is top-level only; numbers are re-serialized | `{"price":184.50,"items":[{"id":1,"debug":"x"}]}` | `{"items":[{"debug":"x","id":1}],"price":184.5}` |
+
+## Real-tokenizer counts
+
+Output of `cargo run -p oxide-compress --example token_count` on 2026-12-15,
+copied without edits. `cl100k_base` and `o200k_base` are the published OpenAI
+BPE tokenizers, as shipped in `tiktoken-rs` 0.12. Claude's tokenizer is not
+published, so these are real counts for two tokenizers, not Claude counts;
+Anthropic's token-counting endpoint would be needed for those.
+
+### Real-tokenizer counts
+
+| Sample | Mode | cl100k_base before → after | Saved | o200k_base before → after | Saved | chars/4 estimate before → after | Saved |
+|---|---|---|---|---|---|---|---|
+| article_news.html | `strip_metadata` (default) | 16098 → 1284 | 92.0% | 16199 → 1269 | 92.2% | 12159 → 1516 | 87.5% |
+| article_news.html | `strip_metadata + chunk_text(2000)` | 16098 → 1284 | 92.0% | 16199 → 1269 | 92.2% | 12159 → 1517 | 87.5% |
+| product_page.html | `strip_metadata` (default) | 27836 → 1181 | 95.8% | 27920 → 1160 | 95.8% | 18481 → 1174 | 93.6% |
+| product_page.html | `strip_metadata + chunk_text(2000)` | 27836 → 1182 | 95.8% | 27920 → 1160 | 95.8% | 18481 → 1175 | 93.6% |
+| docs_page.html | `strip_metadata` (default) | 12104 → 1078 | 91.1% | 12202 → 1079 | 91.2% | 9214 → 1221 | 86.7% |
+| docs_page.html | `strip_metadata + chunk_text(2000)` | 12104 → 1078 | 91.1% | 12202 → 1079 | 91.2% | 9214 → 1222 | 86.7% |
+| api_order_detail.json | `select_fields(data)` (default) | 5564 → 384 | 93.1% | 5655 → 389 | 93.1% | 4257 → 303 | 92.9% |
+| api_product_list.json | `select_fields(sku, name, price_minor, currency, in_stock)` (default) | 9158 → 1018 | 88.9% | 9231 → 1014 | 89.0% | 6580 → 803 | 87.8% |
+| api_search_envelope.json | `select_fields(total, results)` (default) | 6430 → 5885 | 8.5% | 6481 → 5951 | 8.2% | 4570 → 4249 | 7.0% |
+| runbook.md | `strip_metadata` (default) | 944 → 929 | 1.6% | 946 → 930 | 1.7% | 1008 → 1000 | 0.8% |
+| runbook.md | `chunk_text(2000)` | 944 → 930 | 1.5% | 946 → 932 | 1.5% | 1008 → 1003 | 0.5% |
+| runbook.md | `strip_metadata + chunk_text(2000)` | 944 → 929 | 1.6% | 946 → 930 | 1.7% | 1008 → 1001 | 0.7% |
+
+Default modes, all seven samples: cl100k_base 78134 → 11759 (85.0%), o200k_base 78634 → 11792 (85.0%).
+
+What this changes:
+
+- The percentage saved by the real tokenizers is 0.2 to 4.5 points **higher**
+  than the chars/4 estimate on every HTML and JSON row, and the two
+  tokenizers agree with each other within 0.3 points. The chars/4 savings in
+  the main table are therefore slightly conservative, not inflated.
+- Absolute counts differ more than percentages: for the HTML inputs the real
+  counts are about 1.3 to 1.5 times the chars/4 estimate before compression
+  and close to it after, because markup tokenizes densely and prose does not.
+  Estimate B (pieces) overcounts the HTML inputs by about 1.25 to 1.4 times.
+- The runbook control still shows almost no saving (1.6%).
 
 ## What the numbers show
 
@@ -231,7 +274,8 @@ Comments containing `>` are handled correctly (probe "comment containing
 - **No real websites.** The samples are synthetic and were written by the same
   author as the benchmark. Real pages vary far more, for example in how much
   of the page is navigation, hidden templates or text rendered by script.
-- **No real tokenizer.** See the estimate limits above.
+- **No Claude tokenizer.** Real counts are for two published OpenAI
+  tokenizers (see "Real-tokenizer counts"); Claude's counts will differ.
 - **No comparison with other tools.** Nothing here says how the crate compares
   with a readability extractor, an HTML-to-Markdown converter or an HTML
   parser.

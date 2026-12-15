@@ -913,8 +913,6 @@ impl StateRegistry {
 #[cfg(feature = "encrypted")]
 async fn load_or_create_salt(pool: &SqlitePool) -> Result<Vec<u8>> {
     use base64ct::{Base64Url, Encoding};
-    use rand::RngCore;
-
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS registry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     )
@@ -922,7 +920,8 @@ async fn load_or_create_salt(pool: &SqlitePool) -> Result<Vec<u8>> {
     .await?;
 
     let mut fresh = [0u8; SALT_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut fresh);
+    getrandom::fill(&mut fresh)
+        .map_err(|e| KernelError::Other(anyhow::anyhow!("OS random source failed: {e}")))?;
     // `OR IGNORE` keeps the existing salt, also when two openers race.
     sqlx::query("INSERT OR IGNORE INTO registry_meta (key, value) VALUES (?1, ?2)")
         .bind(SALT_META_KEY)

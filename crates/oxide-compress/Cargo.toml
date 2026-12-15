@@ -26,6 +26,9 @@ wasm-bindgen = "0.2"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Real BPE tokenizers for the `token_count` example only (cl100k_base and
+# o200k_base). Not linked into the library or the WASM build.
+tiktoken-rs = "0.12"
 
 [package.metadata.wasm-pack.profile.release]
 # Smallest wasm artifacts: optimize for size, strip debug info.

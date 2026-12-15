@@ -9,11 +9,10 @@ The focus now is depth, not new features: make what exists true, safe and proven
 
 | Id | Item | Effort |
 |----|------|--------|
-| H-02 | Close the Dependabot PRs made obsolete by the 2026-12-12 dependency bump; review the remaining major bumps (axum, scraper, chromiumoxide, thiserror, rand, rcgen, tokio-tungstenite) | S |
 | H-05 | wasmtime is pinned to 48.0.x because 51 needs rustc 1.97; move up when the toolchain allows | S |
 | H-06 | crates.io trusted publishing instead of the long-lived `CRATES_IO_TOKEN` | S |
 
-Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome); H-09 (`ChromiumBackend::close` and drop wait for Chrome to exit before removing the profile folder; stale folders of dead processes are swept on launch); H-08 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes with default features and with the optional features on; CI runs both).
+Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome); H-09 (`ChromiumBackend::close` and drop wait for Chrome to exit before removing the profile folder; stale folders of dead processes are swept on launch); H-08 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes with default features and with the optional features on; CI runs both). Done 2026-12-15: H-02 (major bumps taken: thiserror 2, axum 0.8, scraper 0.29, chromiumoxide 0.9, tokio-tungstenite 0.30, rcgen 0.14; `rand` replaced by `getrandom`; pinned actions moved to checkout v7, upload-artifact v7, download-artifact v8, action-gh-release v3; the Dependabot PRs these replace, and the ones already made obsolete, are closed).
 
 ## 2. Security: what is left
 
@@ -31,12 +30,12 @@ The review's keep / freeze / cut proposal per crate is not decided yet.
 
 | Id | Item | Crate | Effort |
 |----|------|-------|--------|
-| P-08 | Run the `Real specs` workflow once; if GitHub REST fails or passes its 30-minute limit, mark it `known-failing` in `scripts/real-specs.sh` and in `docs/real-specs.md` | `oxide-gen` | S |
 | P-05 | Run the MCP server against the official MCP inspector (requirement-by-requirement check is done, see `docs/mcp-conformance.md`) | `oxide-mcp-server` | S |
 | P-06 | Run `AnthropicClient` once against the real API (only a mock server so far) | `oxide-llm-orchestrator` | S |
-| P-07 | Measure `oxide-compress` with a real tokenizer instead of the character estimate | `oxide-compress` | S |
 
 Done 2026-12-14: P-01 (`scripts/real-specs.sh`, weekly `Real specs` workflow, `docs/real-specs.md`), P-02 (`protox` descriptor parsing), P-03 (MCP conformance pass, `docs/mcp-conformance.md`), P-04 (`docs/compress-benchmarks.md`), P-09 (form-urlencoded bodies with `a[b]` / `a[0]` keys and `multipart/form-data` bodies with file parts, in the IR, client and CLI; tested against a mock server, Stripe not yet regenerated), P-10 (GraphQL documents with schema-typed variables and a default selection set two object levels deep, checked against the schema with `apollo-parser` and against a mock server; no live server run).
+
+Done 2026-12-15: P-08 (first full `Real specs` CI run: all 10 specs, GitHub REST included, generate and pass `cargo check` in under 4 minutes; see `docs/real-specs.md`), P-07 (`token_count` example measures with the `cl100k_base` and `o200k_base` BPE tokenizers: 85.0% saved on the default modes, slightly more than the chars/4 estimate; Claude's own tokenizer is not published; see `docs/compress-benchmarks.md`).
 
 ## 4. Gaps
 

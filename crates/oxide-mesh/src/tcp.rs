@@ -838,7 +838,7 @@ mod tests {
         // Generate a self-signed cert for "localhost".
         let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert_pem = cert.cert.pem();
-        let key_pem = cert.key_pair.serialize_pem();
+        let key_pem = cert.signing_key.serialize_pem();
 
         // Server config.
         let server_cfg = tls_server_config(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
@@ -1358,11 +1358,16 @@ pub(crate) mod test_pki {
             let client_key = KeyPair::generate().unwrap();
             let mut client_params = CertificateParams::new(vec!["client".to_string()]).unwrap();
             client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-            let client = client_params.signed_by(&client_key, &ca, &ca_key).unwrap();
+            let client = client_params
+                .signed_by(
+                    &client_key,
+                    &rcgen::Issuer::from_params(&ca_params, &ca_key),
+                )
+                .unwrap();
 
             Self {
                 server_cert: server.cert.pem(),
-                server_key: server.key_pair.serialize_pem(),
+                server_key: server.signing_key.serialize_pem(),
                 client_ca: ca.pem(),
                 client_cert: client.pem(),
                 client_key: client_key.serialize_pem(),
