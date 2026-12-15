@@ -79,7 +79,14 @@ impl MirrorStore {
         let options = SqliteConnectOptions::new()
             .in_memory(true)
             .create_if_missing(true);
-        let pool = pool_options(1).connect_with(options).await?;
+        // In-memory SQLite dies with its connection: keep exactly one alive
+        // forever (sqlx would otherwise reap it after idle_timeout/max_lifetime).
+        let pool = pool_options(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(options)
+            .await?;
         let (tx, _) = tokio::sync::broadcast::channel(1024);
         let store = Self { pool, tx };
         store.migrate().await?;
@@ -820,6 +827,19 @@ mod tests {
 
     fn upsert(resource: &str, id: &str, payload: serde_json::Value, source: &str) -> Delta {
         Delta::upsert(resource, id, payload, source)
+    }
+
+    #[tokio::test]
+    async fn in_memory_pool_never_reaps_its_only_connection() {
+        // An in-memory SQLite database lives only as long as its connection.
+        // sqlx defaults (min 0, idle_timeout 10 min, max_lifetime 30 min)
+        // would silently drop it, and with it every table and row.
+        let s = MirrorStore::in_memory().await.unwrap();
+        let opts = s.pool.options();
+        assert_eq!(opts.get_max_connections(), 1);
+        assert_eq!(opts.get_min_connections(), 1);
+        assert_eq!(opts.get_idle_timeout(), None);
+        assert_eq!(opts.get_max_lifetime(), None);
     }
 
     #[tokio::test]
