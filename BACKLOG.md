@@ -9,10 +9,9 @@ The focus now is depth, not new features: make what exists true, safe and proven
 
 | Id | Item | Effort |
 |----|------|--------|
-| H-05 | wasmtime is pinned to 48.0.x because 51 needs rustc 1.97; move up when the toolchain allows | S |
 | H-06 | crates.io trusted publishing instead of the long-lived `CRATES_IO_TOKEN` | S |
 
-Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome); H-09 (`ChromiumBackend::close` and drop wait for Chrome to exit before removing the profile folder; stale folders of dead processes are swept on launch); H-08 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes with default features and with the optional features on; CI runs both). Done 2026-12-15: H-02 (major bumps taken: thiserror 2, axum 0.8, scraper 0.29, chromiumoxide 0.9, tokio-tungstenite 0.30, rcgen 0.14; `rand` replaced by `getrandom`; pinned actions moved to checkout v7, upload-artifact v7, download-artifact v8, action-gh-release v3; the Dependabot PRs these replace, and the ones already made obsolete, are closed).
+Done 2026-12-12: H-01 (CI green), H-03 (release no longer uses `--no-verify` and fails on a real publish error), H-04 (CI job for feature flags). Done 2026-12-14: H-07 (`live-browser` tests compile and pass against a real Chrome); H-09 (`ChromiumBackend::close` and drop wait for Chrome to exit before removing the profile folder; stale folders of dead processes are swept on launch); H-08 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes with default features and with the optional features on; CI runs both). Done 2026-12-15: H-02 (major bumps taken: thiserror 2, axum 0.8, scraper 0.29, chromiumoxide 0.9, tokio-tungstenite 0.30, rcgen 0.14; `rand` replaced by `getrandom`; pinned actions moved to checkout v7, upload-artifact v7, download-artifact v8, action-gh-release v3; the Dependabot PRs these replace, and the ones already made obsolete, are closed); H-05 (wasmtime 48.0.11 to 51.0.1 behind the `wasmtime-runtime` feature, which now needs rustc 1.97 or newer; the workspace MSRV stays 1.85).
 
 ## 2. Security: what is left
 

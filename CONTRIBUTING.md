@@ -8,7 +8,7 @@ By participating in this project you agree to abide by the [Code of Conduct](./C
 
 ## Toolchain
 
-* **Rust**: stable (pinned via `rust-toolchain.toml`, currently `>= 1.85` for edition 2024 transitive deps).
+* **Rust**: stable (pinned via `rust-toolchain.toml`, currently `>= 1.85` for edition 2024 transitive deps; `>= 1.97` when building `oxide-k` with the `wasmtime-runtime` feature).
 * **wasm-pack** *(optional, for `oxide-compress`)*: install via `curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh`.
 * **Chromium / Chrome** *(optional, for `oxide-browser-sh` live tests)*: any modern build.
 
