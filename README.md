@@ -40,7 +40,7 @@ claude mcp add petstore --env OXIDE_BASE_URL=https://your.api/v1 -- \
 
 Tools start from an almost empty environment, so pass every variable the API needs (base URL, tokens) with `--pass-env`. `--tools-dir` runs programs from that folder: point it only at code you generated or trust. More recipes are in [`USAGE.md`](./USAGE.md).
 
-Not supported yet: OpenAPI 3.1 specs, and API authentication from `securitySchemes` (a credential can only be sent as a header parameter the spec declares). See [Known limitations](#known-limitations).
+Authentication comes from the spec's `securitySchemes` (API key in a header, query or cookie; HTTP bearer or basic; OAuth 2 and OpenID Connect as a bearer token). Each scheme reads its credential from an environment variable named `<API>_<SCHEME>`, for example `VAULT_ITEMS_API_KEY`. The generated `mcp.json` lists these variables and the MCP server passes exactly those through to the tool, so set them in the server's environment (for Claude Code, with `--env`). OpenAPI 3.0 and 3.1 specs are both read.
 
 ## Status
 
