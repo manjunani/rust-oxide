@@ -224,9 +224,9 @@ fn walk(el: ElementRef<'_>, out: &mut String, list_depth: usize) {
 
 /// Phrasing elements that can be folded into a surrounding text run.
 const INLINE_TAGS: &[&str] = &[
-    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "img",
-    "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup",
-    "time", "u", "var",
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "img", "ins",
+    "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u",
+    "var",
 ];
 
 /// True if `el` and all its descendants are inline, so rendering it with
@@ -348,9 +348,8 @@ fn clean_after_strip(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev: Option<char> = None;
     for ch in s.chars() {
-        let inserted_break = ch == '#'
-            && matches!(prev, None | Some(' ') | Some('\n'))
-            && !out.ends_with("\n\n");
+        let inserted_break =
+            ch == '#' && matches!(prev, None | Some(' ') | Some('\n')) && !out.ends_with("\n\n");
         if inserted_break && !out.is_empty() {
             if out.ends_with(' ') {
                 out.pop();
