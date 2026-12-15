@@ -599,6 +599,9 @@ impl Tool for BusTool {
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     inner: HashMap<String, Arc<dyn Tool>>,
+    /// Environment variables passed through to every tool loaded from a
+    /// manifest (see [`ToolRegistry::pass_env`]).
+    pass_env: Vec<String>,
 }
 
 impl ToolRegistry {
@@ -614,6 +617,16 @@ impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.descriptor().name.clone();
         self.inner.insert(name, tool);
+    }
+
+    /// Pass the server's value of `key` through to every tool that
+    /// [`ToolRegistry::load_dir`] / [`ToolRegistry::load_manifest`] loads
+    /// after this call, for example `OXIDE_BASE_URL` or an API token the
+    /// generated CLI reads. Tools start from an empty environment otherwise
+    /// (see [`CliTool::DEFAULT_ENV_ALLOWLIST`]). Tools registered in code
+    /// are not affected.
+    pub fn pass_env(&mut self, key: impl Into<String>) {
+        self.pass_env.push(key.into());
     }
 
     /// Look up a tool by name.
@@ -714,7 +727,10 @@ impl ToolRegistry {
                     .input_schema
                     .unwrap_or_else(ToolInputSchema::empty),
             };
-            let cli = CliTool::new(descriptor, bin_path, vec![subcommand]);
+            let mut cli = CliTool::new(descriptor, bin_path, vec![subcommand]);
+            for key in &self.pass_env {
+                cli = cli.inherit_env(key.clone());
+            }
             self.register(std::sync::Arc::new(cli));
             count += 1;
         }

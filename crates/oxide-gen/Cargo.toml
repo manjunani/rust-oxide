@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Spec-to-crate generator for Rust Oxide. Generates Rust clients, CLI commands, SKILL.md, and MCP server configs from OpenAPI, GraphQL, and gRPC specs."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-gen"
+keywords = ["openapi", "mcp", "codegen", "graphql", "grpc"]
+categories = ["development-tools", "command-line-utilities", "api-bindings"]
 
 [lib]
 name = "oxide_gen"

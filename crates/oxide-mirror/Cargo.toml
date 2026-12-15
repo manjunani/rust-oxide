@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Local, event-sourced data mirror for Rust Oxide. Pulls deltas from API sources, resolves conflicts with pluggable strategies, persists everything to SQLite, and exposes a SQL query interface for agent cross-service reasoning."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-mirror"
+keywords = ["sqlite", "sync", "event-sourcing", "agent", "mirror"]
+categories = ["database"]
 
 [lib]
 name = "oxide_mirror"

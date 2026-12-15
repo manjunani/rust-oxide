@@ -2,6 +2,8 @@
 name = "oxide-wasm"
 version = "0.1.0"
 edition = "2021"
+# Placeholder crate; not published to crates.io.
+publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]

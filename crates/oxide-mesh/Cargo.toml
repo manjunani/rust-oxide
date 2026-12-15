@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Inter-agent communication for Rust Oxide. Tokio-channel mesh for in-process federation plus a JSON-framed TCP transport for cross-host peers; ties into oxide-k via the message bus."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-mesh"
+keywords = ["agent", "p2p", "crdt", "mesh", "libp2p"]
+categories = ["network-programming", "asynchronous"]
 
 [lib]
 name = "oxide_mesh"

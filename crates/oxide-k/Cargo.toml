@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Oxide Kernel - in-process kernel (module lifecycle, message bus, state registry) for the Rust Oxide agent toolkit"
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-k"
+keywords = ["agent", "ai", "message-bus", "kernel", "wasm"]
+categories = ["asynchronous", "concurrency"]
 
 [lib]
 name = "oxide_k"
