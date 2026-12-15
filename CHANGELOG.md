@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — dependencies and proof runs (2026-12-15)
+
+- Major dependency bumps (H-02): `thiserror` 2, `axum` 0.8, `scraper` 0.29, `chromiumoxide` 0.9 (its `tokio-runtime` feature no longer exists; tokio is the only runtime), `tokio-tungstenite` 0.30 (WebSocket text frames are `Utf8Bytes`), `rcgen` 0.14 (tests only). `oxide-k`'s `encrypted` feature now takes the KDF salt from `getrandom` instead of `rand`. Generated crates still pin `tokio-tungstenite` 0.23 and are unchanged.
+- GitHub Actions pinned to newer releases by commit SHA: `actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2, `actions/download-artifact` v8.0.2, `softprops/action-gh-release` v3.0.6.
+- Removed the unused `workspace.package.description` field (Cargo warned about it on every build).
+- `Real specs` workflow ran in full for the first time (P-08): all 10 specs, GitHub REST included, generate and pass `cargo check`. Results in `docs/real-specs.md`.
+- New `token_count` example in `oxide-compress` (P-07) counts tokens with the `cl100k_base` and `o200k_base` BPE tokenizers via `tiktoken-rs` (dev-dependency only). Default modes save 85.0% on the seven samples; results in `docs/compress-benchmarks.md`.
+
 ### Changed — docs build and CI (2026-12-14)
 
 - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` now passes, with default features and with the optional features on (H-08). Fixed broken and redundant intra-doc links in `oxide-graph`, `oxide-mirror` and `oxide-k`. Crates whose docs link to items behind an optional feature (`oxide-k`, `oxide-mesh`, `oxide-browser-sh`) allow broken links only when that feature is off.

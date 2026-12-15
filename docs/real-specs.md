@@ -39,6 +39,42 @@ once a week. It does not run on pushes or pull requests.
 
 ## Results
 
+### CI run, 2026-12-15
+
+The first full run of the `Real specs` workflow
+([run 49476490378](https://github.com/manjunani/rust-oxide/actions/runs/49476490378),
+`ubuntu-latest`, stable Rust, commit `32a6763` on `main`) passed every
+required spec, with the generator that includes form bodies, GraphQL
+documents and `$ref` resolution. The script's summary table, copied without
+edits:
+
+```text
+SPEC                     GENERATE   CARGO CHECK  REQUIRED
+----                     --------   -----------  --------
+real_petstore            ok         ok           must-pass
+real_twilio              ok         ok           must-pass
+real_stripe              ok         ok           must-pass
+real_github_rest         ok         ok           must-pass
+real_github_graphql      ok         ok           must-pass
+real_pubsub              ok         ok           must-pass
+real_longrunning         ok         ok           must-pass
+fixture_shapes           ok         ok           must-pass
+fixture_legacy_proto2    ok         ok           must-pass
+fixture_keywords         ok         ok           must-pass
+
+real-specs: all required specs passed
+```
+
+Time per spec (generate plus `cargo check`, from the log timestamps):
+Petstore 15 s, Twilio 7 s, Stripe 42 s, GitHub REST 70 s, GitHub GraphQL
+29 s, Pub/Sub 18 s, long-running operations 5 s, each fixture about 1 s. The
+whole job took under 4 minutes, well inside the 30-minute budget, so GitHub
+REST stays `must-pass`. This settles notes 1 and 2 below: every crate in the
+table now compiles with the final generator, including the regenerated Stripe
+and Twilio crates with form bodies.
+
+### Local runs, 2026-12-14
+
 Observed on 2026-12-14, macOS (Apple silicon), Rust 1.95.0. Commits are the
 ones pinned in `scripts/real-specs.sh`.
 
@@ -74,13 +110,12 @@ Notes on how each result was observed:
    `Option`, `Vec` or `Box`). They were not rebuilt afterwards.
 
 Petstore, Twilio and Stripe passed inside a run of `scripts/real-specs.sh`
-with the final generator. No complete run of the script has finished yet:
-the one local run was stopped during the GitHub REST check. The first CI run
-of the workflow is the first full result; update this page from its table.
+with the final generator. The one local run was stopped during the GitHub
+REST check; the CI run above is the first complete run.
 
 No spec is known to fail, so the script has no `known-failing` entries.
-If GitHub REST fails or times out in CI, move it to `known-failing` in the
-script with the reason and record it here.
+If a spec starts failing or timing out in the weekly run, move it to
+`known-failing` in the script with the reason and record it here.
 
 ## What was skipped or fell back
 
@@ -95,8 +130,9 @@ These are per kind; the numbers are from the specs above.
   as `a[b]` and `a[0]`) and `multipart/form-data` bodies are sent; only raw
   binary and other media types are still left out. This was tested with
   small fixtures against a mock server (`crates/oxide-gen/tests/generated_crates.rs`);
-  the Stripe and Twilio crates have not been regenerated and rechecked with
-  it yet, so the results in the table predate it.
+  the Stripe and Twilio crates regenerated with it pass `cargo check` in the
+  2026-12-15 CI run, but no request was sent to the real Stripe or Twilio
+  API.
 - `oneOf`, `anyOf`, `allOf` and inline (unnamed) object schemas become
   `serde_json::Value`. Counted as struct fields typed `serde_json::Value`:
   952 in Stripe, 604 in GitHub REST, 41 in Twilio.
@@ -136,8 +172,8 @@ These are per kind; the numbers are from the specs above.
   fields with required arguments. The documents are checked against the
   schema with `apollo-parser` in `crates/oxide-gen/tests/graphql_documents.rs`
   and the generated client against a mock server; they have not been sent to
-  a live GraphQL server, and the GitHub GraphQL crate has not been
-  regenerated and rechecked with it yet. Object-typed fields are `Option` in
+  a live GraphQL server. The GitHub GraphQL crate regenerated with them
+  passes `cargo check` in the 2026-12-15 CI run. Object-typed fields are `Option` in
   the generated structs, because a default selection can leave them out.
 
 **Protocol Buffers**
