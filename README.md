@@ -42,6 +42,17 @@ Tools start from an almost empty environment, so pass every variable the API nee
 
 Authentication comes from the spec's `securitySchemes` (API key in a header, query or cookie; HTTP bearer or basic; OAuth 2 and OpenID Connect as a bearer token). Each scheme reads its credential from an environment variable named `<API>_<SCHEME>`, for example `VAULT_ITEMS_API_KEY`. The generated `mcp.json` lists these variables and the MCP server passes exactly those through to the tool, so set them in the server's environment (for Claude Code, with `--env`). OpenAPI 3.0 and 3.1 specs are both read.
 
+## Big APIs: three tools instead of hundreds
+
+A generated GitHub REST client has 1,295 operations. Served one tool per operation, its `tools/list` alone is about 189,000 tokens. `oxide-toolset` serves the same tools as three: `search_tools`, `describe_tool` and `call_tool`, about 300 tokens, and caps each reply (`fields` to keep only some keys, `max_chars` to cut the rest). Measurements are in [`docs/toolset-benchmarks.md`](./docs/toolset-benchmarks.md).
+
+```bash
+cargo build -p oxide-toolset
+./target/debug/oxide-toolset --tools-dir ./generated
+```
+
+It takes the same `--tools-dir` and `--pass-env` flags as `oxide-mcp-server`.
+
 ## Status
 
 Crates and what each does today (`oxide-mesh` libp2p and `oxide-graph` Neo4j support are the least exercised parts; treat them as experimental):
