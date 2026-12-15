@@ -1,6 +1,6 @@
 //! # `oxide-mesh` — Inter-Agent Communication
 //!
-//! Lightweight, transport-agnostic peer-to-peer fabric for Rust Oxide agents.
+//! Lightweight, transport-agnostic peer-to-peer fabric for Ferroagent agents.
 //! Two transports ship today:
 //!
 //! * [`local`] — in-process `tokio::sync::mpsc` channels. Used by tests and

@@ -1,6 +1,6 @@
 //! # Oxide Compress
 //!
-//! Token-compression primitives for the Rust Oxide agent toolkit. The crate
+//! Token-compression primitives for the Ferroagent agent toolkit. The crate
 //! is designed to run as a WebAssembly (WASM) plugin inside the kernel's
 //! Layer 2 sandbox, but it also compiles natively so that it can be unit-tested
 //! and embedded directly inside other Rust crates.

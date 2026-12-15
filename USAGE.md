@@ -1,4 +1,4 @@
-# How to Use Rust Oxide
+# How to Use Ferroagent
 
 A practical, no-marketing tour of what each crate does, how to drive it, and what it deliberately does **not** do. If `README.md` is the spec, this is the operator's manual.
 
@@ -6,7 +6,7 @@ A practical, no-marketing tour of what each crate does, how to drive it, and wha
 
 ## 1. What it is, in one paragraph
 
-Rust Oxide is a set of nine cooperating Rust crates (pre-1.0, experimental) that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
+Ferroagent is a set of nine cooperating Rust crates (pre-1.0, experimental) that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
 
 ---
 

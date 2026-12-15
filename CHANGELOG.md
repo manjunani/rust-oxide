@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — project name (2026-12-15)
+
+- The project is now called Ferroagent (was Rust Oxide) in docs, crate descriptions and authors. Crate names (`oxide-*`) and the repository URL are unchanged.
+
 ### Added — spec-to-MCP quickstart (2026-12-15)
 
 - `oxide-mcp-server` binary: `--tools-dir <DIR>` (repeatable) loads every `oxide-gen` `mcp.json` under `DIR` through `ToolRegistry::load_dir`, so generated crates can be served without writing a launcher. `--pass-env <NAME>` (repeatable) passes a variable such as `OXIDE_BASE_URL` or an API token through to the loaded tools. With no flags the binary behaves as before (empty registry).

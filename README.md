@@ -1,4 +1,6 @@
-# Rust Oxide
+# Ferroagent
+
+*Formerly Rust Oxide. The repository is still `manjunani/rust-oxide`, and the crates keep their `oxide-*` names.*
 
 **Point it at an OpenAPI, GraphQL or gRPC spec and get a typed Rust client, a CLI and working MCP tools for Claude Code and other agents.**
 
@@ -37,6 +39,8 @@ claude mcp add petstore --env OXIDE_BASE_URL=https://your.api/v1 -- \
 ```
 
 Tools start from an almost empty environment, so pass every variable the API needs (base URL, tokens) with `--pass-env`. `--tools-dir` runs programs from that folder: point it only at code you generated or trust. More recipes are in [`USAGE.md`](./USAGE.md).
+
+Not supported yet: OpenAPI 3.1 specs, and API authentication from `securitySchemes` (a credential can only be sent as a header parameter the spec declares). See [Known limitations](#known-limitations).
 
 ## Status
 

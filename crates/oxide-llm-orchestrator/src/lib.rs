@@ -1,9 +1,9 @@
-//! # `oxide-llm-orchestrator` — LLM Front-Door for Rust Oxide
+//! # `oxide-llm-orchestrator` — LLM Front-Door for Ferroagent
 //!
 //! Provider-agnostic client for OpenAI-compatible chat-completion endpoints
 //! (OpenAI, OpenRouter, Ollama, vLLM, …) and for the native Anthropic
 //! Messages API, plus the prompt-engineering and feedback-loop logic that ties LLMs into the rest of
-//! the Rust Oxide stack.
+//! the Ferroagent stack.
 //!
 //! Layout:
 //!

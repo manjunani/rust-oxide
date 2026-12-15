@@ -1,4 +1,4 @@
-//! # `oxide-mcp-server` — MCP server for Rust Oxide
+//! # `oxide-mcp-server` — MCP server for Ferroagent
 //!
 //! Implements a stdio JSON-RPC 2.0 server for the
 //! [Model Context Protocol](https://modelcontextprotocol.io) (revisions

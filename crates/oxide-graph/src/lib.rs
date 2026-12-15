@@ -1,6 +1,6 @@
 //! # `oxide-graph` — Semantic Knowledge Graph
 //!
-//! In-memory typed property graph used by Rust Oxide to fuse data from
+//! In-memory typed property graph used by Ferroagent to fuse data from
 //! `oxide-mirror` (structured API rows), `oxide-browser-sh` (web
 //! extractions), and any other module that emits facts. The graph stays
 //! pure-Rust + dependency-free so it works in tests and embedded contexts;
