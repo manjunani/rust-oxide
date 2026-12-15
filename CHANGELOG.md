@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — wasmtime 51 (2026-12-15)
+
+- `oxide-k`'s optional `wasmtime-runtime` feature moves from `wasmtime` 48.0.11 to 51.0.1 (H-05). Building with that feature now needs rustc 1.97 or newer; the workspace MSRV (1.85) is unchanged for every other build.
+- Removed dependencies Cargo 1.100 reports as unused: `serde` from `oxide-compress`, `serde` and `wasm-bindgen` from the `oxide-wasm` placeholder.
+
 ### Changed — dependencies and proof runs (2026-12-15)
 
 - Major dependency bumps (H-02): `thiserror` 2, `axum` 0.8, `scraper` 0.29, `chromiumoxide` 0.9 (its `tokio-runtime` feature no longer exists; tokio is the only runtime), `tokio-tungstenite` 0.30 (WebSocket text frames are `Utf8Bytes`), `rcgen` 0.14 (tests only). `oxide-k`'s `encrypted` feature now takes the KDF salt from `getrandom` instead of `rand`. Generated crates still pin `tokio-tungstenite` 0.23 and are unchanged.

@@ -48,7 +48,9 @@ getrandom        = { version = "0.3",  optional = true }
 [dependencies.wasmtime]
 # Pinned past every known advisory (CVE-2026-35186 family + earlier);
 # track `cargo audit` and bump as new advisories land.
-version = "48.0.11"
+# wasmtime 51 needs rustc >= 1.97, above the workspace MSRV (1.85); only
+# builds that enable the `wasmtime-runtime` feature need the newer compiler.
+version = "51.0.1"
 default-features = false
 features = ["cranelift", "runtime", "std"]
 optional = true
