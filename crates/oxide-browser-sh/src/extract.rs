@@ -195,14 +195,56 @@ fn walk(el: ElementRef<'_>, out: &mut String, list_depth: usize) {
             out.push('\n');
         }
         _ => {
-            // Generic container: recurse into children so nested headings /
-            // paragraphs still get picked up.
+            // Generic container: recurse into block children so nested
+            // headings / paragraphs still get picked up, and gather runs of
+            // bare text + inline elements (`<div>Price: $64.00</div>`) into
+            // their own paragraphs instead of dropping them.
+            let mut pending = String::new();
             for child in el.children() {
-                if let Some(c) = ElementRef::wrap(child) {
-                    walk(c, out, list_depth);
+                match child.value() {
+                    Node::Text(t) => pending.push_str(t),
+                    Node::Element(_) => {
+                        let Some(c) = ElementRef::wrap(child) else {
+                            continue;
+                        };
+                        if is_inline_only(c) {
+                            inline_element(c, &mut pending);
+                        } else {
+                            flush_inline(&mut pending, out);
+                            walk(c, out, list_depth);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            flush_inline(&mut pending, out);
         }
+    }
+}
+
+/// Phrasing elements that can be folded into a surrounding text run.
+const INLINE_TAGS: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "img",
+    "ins", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup",
+    "time", "u", "var",
+];
+
+/// True if `el` and all its descendants are inline, so rendering it with
+/// [`inline_element`] loses no block structure (e.g. an `<a>` wrapping a
+/// `<h3>` card title is still walked as a block).
+fn is_inline_only(el: ElementRef<'_>) -> bool {
+    el.descendants()
+        .filter_map(ElementRef::wrap)
+        .all(|d| INLINE_TAGS.contains(&d.value().name()))
+}
+
+/// Emit a gathered inline run as a paragraph, if it holds any text.
+fn flush_inline(pending: &mut String, out: &mut String) {
+    let text = pending.split_whitespace().collect::<Vec<_>>().join(" ");
+    pending.clear();
+    if !text.is_empty() {
+        out.push_str(&text);
+        out.push_str("\n\n");
     }
 }
 
@@ -226,48 +268,53 @@ fn inline_walk(el: ElementRef<'_>, buf: &mut String) {
             Node::Text(t) => buf.push_str(t),
             Node::Element(_) => {
                 if let Some(c) = ElementRef::wrap(child) {
-                    let tag = c.value().name();
-                    if DROP_TAGS.contains(&tag) {
-                        continue;
-                    }
-                    match tag {
-                        "a" => {
-                            let href = c.value().attr("href").unwrap_or("");
-                            let mut inner = String::new();
-                            inline_walk(c, &mut inner);
-                            let inner = inner.trim();
-                            if !href.is_empty() && !inner.is_empty() {
-                                buf.push_str(&format!("[{inner}]({href})"));
-                            } else {
-                                buf.push_str(inner);
-                            }
-                        }
-                        "strong" | "b" => {
-                            buf.push_str("**");
-                            inline_walk(c, buf);
-                            buf.push_str("**");
-                        }
-                        "em" | "i" => {
-                            buf.push('*');
-                            inline_walk(c, buf);
-                            buf.push('*');
-                        }
-                        "code" => {
-                            buf.push('`');
-                            inline_walk(c, buf);
-                            buf.push('`');
-                        }
-                        "img" => {
-                            let alt = c.value().attr("alt").unwrap_or("");
-                            let src = c.value().attr("src").unwrap_or("");
-                            buf.push_str(&format!("![{alt}]({src})"));
-                        }
-                        _ => inline_walk(c, buf),
-                    }
+                    inline_element(c, buf);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Render one element (and its contents) as inline Markdown into `buf`.
+fn inline_element(c: ElementRef<'_>, buf: &mut String) {
+    let tag = c.value().name();
+    if DROP_TAGS.contains(&tag) {
+        return;
+    }
+    match tag {
+        "a" => {
+            let href = c.value().attr("href").unwrap_or("");
+            let mut inner = String::new();
+            inline_walk(c, &mut inner);
+            let inner = inner.trim();
+            if !href.is_empty() && !inner.is_empty() {
+                buf.push_str(&format!("[{inner}]({href})"));
+            } else {
+                buf.push_str(inner);
+            }
+        }
+        "strong" | "b" => {
+            buf.push_str("**");
+            inline_walk(c, buf);
+            buf.push_str("**");
+        }
+        "em" | "i" => {
+            buf.push('*');
+            inline_walk(c, buf);
+            buf.push('*');
+        }
+        "code" => {
+            buf.push('`');
+            inline_walk(c, buf);
+            buf.push('`');
+        }
+        "img" => {
+            let alt = c.value().attr("alt").unwrap_or("");
+            let src = c.value().attr("src").unwrap_or("");
+            buf.push_str(&format!("![{alt}]({src})"));
+        }
+        _ => inline_walk(c, buf),
     }
 }
 
@@ -296,13 +343,13 @@ fn clean_after_strip(s: &str) -> String {
     // strip_metadata replaces all whitespace with single spaces. Restore line
     // breaks before headings / list bullets / fence markers so chunkers can
     // still find paragraph boundaries.
+    // Work on `char`s, not bytes: pushing `byte as char` would re-encode
+    // each byte of a multi-byte sequence as Latin-1 ("Café" -> "CafÃ©").
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        let ch = bytes[i];
-        let inserted_break = matches!(ch, b'#')
-            && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\n')
+    let mut prev: Option<char> = None;
+    for ch in s.chars() {
+        let inserted_break = ch == '#'
+            && matches!(prev, None | Some(' ') | Some('\n'))
             && !out.ends_with("\n\n");
         if inserted_break && !out.is_empty() {
             if out.ends_with(' ') {
@@ -310,8 +357,8 @@ fn clean_after_strip(s: &str) -> String {
             }
             out.push_str("\n\n");
         }
-        out.push(ch as char);
-        i += 1;
+        out.push(ch);
+        prev = Some(ch);
     }
     out.trim().to_string()
 }
@@ -366,6 +413,41 @@ mod tests {
         let out = extract_markdown(HTML, &ExtractOptions::default());
         assert!(out.markdown.contains("[link](/x)"));
         assert!(out.markdown.contains("**test**"));
+    }
+
+    #[test]
+    fn preserves_non_ascii_text() {
+        let html = r#"<html><body><main>
+            <p>Café costs ₹ 500 🎉</p>
+            <h2>नमस्ते दुनिया</h2>
+            <p>— end</p>
+        </main></body></html>"#;
+        for strip in [true, false] {
+            let opts = ExtractOptions {
+                max_chunk_chars: None,
+                strip_boilerplate: strip,
+            };
+            let md = extract_markdown(html, &opts).markdown;
+            assert!(md.contains("Café"), "strip={strip}: {md:?}");
+            assert!(md.contains("₹ 500"), "strip={strip}: {md:?}");
+            assert!(md.contains('🎉'), "strip={strip}: {md:?}");
+            assert!(md.contains("## नमस्ते दुनिया"), "strip={strip}: {md:?}");
+            assert!(md.contains("— end"), "strip={strip}: {md:?}");
+            assert!(!md.contains('Ã'), "mojibake in {md:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_text_directly_inside_containers() {
+        let html = r#"<html><body>
+            <div class="price">Price: $64.00</div>
+            <div>Sold by <a href="/s">Acme</a> <span>today</span><p>Para</p>tail</div>
+        </body></html>"#;
+        let md = extract_markdown(html, &ExtractOptions::default()).markdown;
+        assert!(md.contains("Price: $64.00"), "{md:?}");
+        assert!(md.contains("Sold by [Acme](/s) today"), "{md:?}");
+        assert!(md.contains("Para"), "{md:?}");
+        assert!(md.contains("tail"), "{md:?}");
     }
 
     #[test]
