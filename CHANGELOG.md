@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — browser selector matching (2026-12-16)
+
+- `oxide-browser-sh`: role/text selectors prefer an exact (case- and whitespace-insensitive) accessible name, use a substring only when it names one element, and return the new `BrowserError::AmbiguousSelector` instead of the first of several matches. CSS hints are escaped and unique (structural `:nth-of-type` path as a fallback), so "Delete" no longer clicks a plain "Save" button. `DefaultHealing` matches whole id/class words of the same kind and tag (`.btn` no longer heals to `#submit-btn`), and `BrowserSession` runs `verify_healed_selector` on every healed selector.
+
+### Fixed — mesh delivery to remote peers (2026-12-16)
+
+- `oxide-mesh`: remote TCP/TLS peers now receive the messages routed to them (written back as JSON lines; `TcpClient::recv` reads them) instead of having them dropped once their channel filled. `MeshHandle::publish` rejects a `from` other than the handle's id (`MeshError::SenderMismatch`) and reports a full or closed recipient for `Direct` (and for a `Task` nobody could take) as `MeshError::Undeliverable`; other fan-out stays best effort and is counted in `LocalMesh::dropped_messages`. A closing connection no longer evicts a newer connection that reused its id (`MeshHandle::leave`).
+
+### Fixed — `BudgetGuard` overshoot under concurrency (2026-12-16)
+
+- `BudgetGuard` now reserves each call's worst case (prompt estimate + `max_tokens`, or `DEFAULT_COMPLETION_RESERVE` = 16,000 when unset; change with `with_completion_reserve`) under one lock before sending, so concurrent calls can no longer all pass the check and overshoot the dollar or token cap. After the call the reservation is released and actual usage charged; failed calls are charged nothing, cancelled calls their full reservation. `BudgetState` gains `dollars_reserved` and `tokens_reserved`. Requests whose worst case does not fit the remaining budget are now refused up front, so small token caps need `max_tokens` or a smaller reserve.
+
 ### Changed — release safety (2026-12-16)
 
 - The release workflow refuses a tag that is not `v<version>` of every published crate (`scripts/check-release-version.sh`) or that points at a commit not on `main`, and `cargo publish` now waits for the binaries, the WASM build and the GitHub release instead of only the binaries.

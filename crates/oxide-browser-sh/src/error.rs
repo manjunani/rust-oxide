@@ -20,6 +20,16 @@ pub enum BrowserError {
     #[error("element not found: {0:?}")]
     NotFound(Selector),
 
+    /// A role or text selector matched several elements equally well, so
+    /// acting on one of them would be a guess.
+    #[error("selector is ambiguous: {selector:?} matches {matches} elements")]
+    AmbiguousSelector {
+        /// The selector that matched more than one element.
+        selector: Selector,
+        /// How many elements it matched.
+        matches: usize,
+    },
+
     /// Self-healing exhausted its retry budget without succeeding.
     #[error("self-healing gave up after {attempts} attempt(s); last error: {last_error}")]
     HealingExhausted {

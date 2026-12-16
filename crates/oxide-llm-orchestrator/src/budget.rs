@@ -25,9 +25,32 @@
 //!   reports, or at the requested model's rate if the reported name is not in
 //!   the table (routers and dated snapshots rename models).
 //!
-//! Caps are checked before each call, so one call can overshoot a cap; the
-//! next call is then refused. A stream's cost is recorded only once it ends
-//! or is dropped.
+//! # Reservations
+//!
+//! Before a call is sent, the guard reserves its worst case under one lock:
+//! the prompt estimate (see above) plus [`ChatRequest::max_tokens`], or plus
+//! [`DEFAULT_COMPLETION_RESERVE`] when the request sets none (change it with
+//! [`BudgetGuard::with_completion_reserve`]), priced at the requested model's
+//! rate. The call is refused unless spent + reserved + this reservation fits
+//! every cap, so concurrent calls cannot all pass the check and overshoot
+//! together. The request also takes its requests-per-minute slot then.
+//!
+//! When the call ends, its reservation is released and its usage charged:
+//!
+//! * **Success:** the provider-reported usage, or the estimate above.
+//! * **Error:** nothing. [`LlmError`] carries no usage, so there is no
+//!   provider figure to charge; the request still counts toward the
+//!   requests-per-minute cap. A provider that bills a request it then fails
+//!   is undercounted by that request.
+//! * **Cancelled** (the caller's future is dropped mid-call, for example by a
+//!   timeout): the whole reservation is charged, because the provider may
+//!   have run the call and nothing reports what it cost.
+//! * **Streams** hold their reservation until they end or are dropped, then
+//!   are charged as described above.
+//!
+//! A call can still exceed its own reservation, when the prompt estimate is
+//! low or the provider ignores `max_tokens`; the cap is then overshot by
+//! that one call, and later calls are refused.
 //!
 //! The guard is built around the [`LlmClient`] trait, so it composes with the
 //! [`OpenAiClient`](crate::client::OpenAiClient), the
@@ -48,6 +71,11 @@ use crate::client::{
     ChatRequest, ChatResponse, CompletionStream, LlmClient, MeteredStream, Usage, UsageHandle,
 };
 use crate::error::{LlmError, Result};
+
+/// Completion tokens reserved for a request that sets no
+/// [`ChatRequest::max_tokens`]. Matches the `max_tokens` the
+/// [`AnthropicClient`](crate::anthropic::AnthropicClient) sends by default.
+pub const DEFAULT_COMPLETION_RESERVE: u32 = crate::anthropic::DEFAULT_MAX_TOKENS;
 
 /// Characters counted as one token when the provider reports no usage.
 /// Real tokenisers average about four characters per token on English text,
@@ -156,6 +184,10 @@ pub struct BudgetState {
     pub requests: u64,
     /// Total responses that were rejected pre-flight.
     pub rejected: u64,
+    /// Worst-case dollars reserved by calls still in flight.
+    pub dollars_reserved: f64,
+    /// Worst-case tokens reserved by calls still in flight.
+    pub tokens_reserved: u64,
 }
 
 struct GuardInner {
@@ -163,6 +195,8 @@ struct GuardInner {
     pricing: Pricing,
     state: BudgetState,
     request_window: VecDeque<Instant>,
+    completion_reserve: u32,
+    in_flight: u64,
 }
 
 /// [`LlmClient`] wrapper that enforces budgets before delegating to an inner
@@ -215,8 +249,19 @@ impl BudgetGuard {
                 pricing,
                 state: BudgetState::default(),
                 request_window: VecDeque::new(),
+                completion_reserve: DEFAULT_COMPLETION_RESERVE,
+                in_flight: 0,
             })),
         }
+    }
+
+    /// Completion tokens to reserve for requests that set no
+    /// [`ChatRequest::max_tokens`] (default [`DEFAULT_COMPLETION_RESERVE`]).
+    /// Set it to the provider's default output limit.
+    #[must_use]
+    pub fn with_completion_reserve(self, tokens: u32) -> Self {
+        self.inner.lock().unwrap().completion_reserve = tokens;
+        self
     }
 
     /// Snapshot of the running state.
@@ -224,10 +269,12 @@ impl BudgetGuard {
         self.inner.lock().unwrap().state.clone()
     }
 
-    /// Pre-flight check + RPM bookkeeping. Returns `Err(BudgetExceeded)`
-    /// if any cap is already past or the call could not be priced, otherwise
-    /// records the request timestamp.
-    fn check_in(&self, model: &str) -> Result<()> {
+    /// Pre-flight check. Under one lock: trims the RPM window, checks every
+    /// cap against spent + reserved + this call's worst case, and, if all
+    /// fit, records the request timestamp and adds the worst case to the
+    /// reserved totals. Returns `Err` if any cap would be exceeded or the
+    /// call could not be priced.
+    fn reserve(&self, request: &ChatRequest, prompt_chars: usize) -> Result<Reservation> {
         let mut guard = self.inner.lock().unwrap();
 
         // Trim window.
@@ -240,6 +287,19 @@ impl BudgetGuard {
             }
         }
 
+        let prompt_tokens = estimate_tokens(prompt_chars);
+        let completion_tokens = request.max_tokens.unwrap_or(guard.completion_reserve);
+        let worst = Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        };
+        let tokens = u64::from(prompt_tokens) + u64::from(completion_tokens);
+        let dollars = guard
+            .pricing
+            .cost(&request.model, &request.model, &worst)
+            .unwrap_or(0.0);
+
         if let Some(cap) = guard.caps.max_rpm {
             if guard.request_window.len() as u32 >= cap {
                 guard.state.rejected += 1;
@@ -250,29 +310,37 @@ impl BudgetGuard {
             }
         }
         if let Some(cap) = guard.caps.max_dollars {
-            if guard.state.dollars_spent >= cap {
+            if !guard.pricing.rates.contains_key(&request.model) {
                 guard.state.rejected += 1;
                 return Err(LlmError::Other(anyhow::anyhow!(
-                    "budget exceeded (dollars): ${:.4} >= ${:.4} cap",
-                    guard.state.dollars_spent,
-                    cap
+                    "budget guard: model `{}` has no price in the pricing table, so its \
+                     cost cannot be counted against the dollars cap; add it with \
+                     Pricing::with_model",
+                    request.model
                 )));
             }
-            if !guard.pricing.rates.contains_key(model) {
+            let committed = guard.state.dollars_spent + guard.state.dollars_reserved;
+            if committed + dollars > cap {
                 guard.state.rejected += 1;
                 return Err(LlmError::Other(anyhow::anyhow!(
-                    "budget guard: model `{model}` has no price in the pricing table, so its \
-                     cost cannot be counted against the dollars cap; add it with \
-                     Pricing::with_model"
+                    "budget exceeded (dollars): ${:.4} spent + ${:.4} reserved + ${:.4} for \
+                     this call > ${:.4} cap",
+                    guard.state.dollars_spent,
+                    guard.state.dollars_reserved,
+                    dollars,
+                    cap
                 )));
             }
         }
         if let Some(cap) = guard.caps.max_tokens {
-            if guard.state.tokens_spent >= cap {
+            let committed = guard.state.tokens_spent + guard.state.tokens_reserved;
+            if committed.saturating_add(tokens) > cap {
                 guard.state.rejected += 1;
                 return Err(LlmError::Other(anyhow::anyhow!(
-                    "budget exceeded: {} >= {} tokens",
+                    "budget exceeded: {} spent + {} reserved + {} for this call > {} tokens",
                     guard.state.tokens_spent,
+                    guard.state.tokens_reserved,
+                    tokens,
                     cap
                 )));
             }
@@ -280,31 +348,95 @@ impl BudgetGuard {
 
         guard.request_window.push_back(Instant::now());
         guard.state.requests += 1;
-        Ok(())
+        guard.state.tokens_reserved += tokens;
+        guard.state.dollars_reserved += dollars;
+        guard.in_flight += 1;
+        Ok(Reservation {
+            inner: self.inner.clone(),
+            tokens,
+            dollars,
+            settled: false,
+        })
+    }
+}
+
+/// One call's worst case, held from [`BudgetGuard::reserve`] until the call
+/// ends. Settles exactly once; dropped unsettled (the call was cancelled),
+/// it charges the whole reservation.
+struct Reservation {
+    inner: Arc<Mutex<GuardInner>>,
+    tokens: u64,
+    dollars: f64,
+    settled: bool,
+}
+
+impl Reservation {
+    /// Release the reservation and charge `usage`. `model` is the model the
+    /// provider reported, `requested_model` the one asked for (used for the
+    /// price when the reported name is unknown).
+    fn charge(&mut self, model: &str, requested_model: &str, usage: &Usage) {
+        self.settle(|inner| {
+            let total = usage
+                .total_tokens
+                .max(usage.prompt_tokens.saturating_add(usage.completion_tokens));
+            inner.state.tokens_spent += u64::from(total);
+            if let Some(cost) = inner.pricing.cost(model, requested_model, usage) {
+                inner.state.dollars_spent += cost;
+            }
+        });
     }
 
-    /// Post-flight bookkeeping — increment dollar / token counters.
-    /// `model` is the model the provider reported, `requested_model` the one
-    /// asked for (used for the price when the reported name is unknown).
-    fn check_out(&self, model: &str, requested_model: &str, usage: &Usage) {
-        let mut guard = self.inner.lock().unwrap();
-        let total = usage
-            .total_tokens
-            .max(usage.prompt_tokens.saturating_add(usage.completion_tokens));
-        guard.state.tokens_spent += u64::from(total);
-        if let Some(cost) = guard.pricing.cost(model, requested_model, usage) {
-            guard.state.dollars_spent += cost;
+    /// Release the reservation and charge nothing (the call failed).
+    fn release(&mut self) {
+        self.settle(|_| {});
+    }
+
+    fn settle(&mut self, charge: impl FnOnce(&mut GuardInner)) {
+        if self.settled {
+            return;
         }
+        self.settled = true;
+        // Never panic in `Drop`: recover the state from a poisoned lock.
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.in_flight = inner.in_flight.saturating_sub(1);
+        if inner.in_flight == 0 {
+            // Clear float rounding left by adding and subtracting.
+            inner.state.tokens_reserved = 0;
+            inner.state.dollars_reserved = 0.0;
+        } else {
+            inner.state.tokens_reserved = inner.state.tokens_reserved.saturating_sub(self.tokens);
+            inner.state.dollars_reserved = (inner.state.dollars_reserved - self.dollars).max(0.0);
+        }
+        charge(&mut inner);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let (tokens, dollars) = (self.tokens, self.dollars);
+        self.settle(|inner| {
+            inner.state.tokens_spent += tokens;
+            inner.state.dollars_spent += dollars;
+        });
     }
 }
 
 #[async_trait]
 impl LlmClient for BudgetGuard {
     async fn complete(&self, request: ChatRequest) -> Result<ChatResponse> {
-        self.check_in(&request.model)?;
-        let requested_model = request.model.clone();
         let prompt_chars = prompt_chars(&request);
-        let response = self.inner_client.complete(request).await?;
+        let mut reservation = self.reserve(&request, prompt_chars)?;
+        let requested_model = request.model.clone();
+        let response = match self.inner_client.complete(request).await {
+            Ok(response) => response,
+            Err(e) => {
+                reservation.release();
+                return Err(e);
+            }
+        };
         let usage = response.usage.unwrap_or_else(|| {
             let reply_chars = response.content.chars().count()
                 + response
@@ -319,7 +451,7 @@ impl LlmClient for BudgetGuard {
             );
             estimate_usage(prompt_chars, reply_chars)
         });
-        self.check_out(&response.model, &requested_model, &usage);
+        reservation.charge(&response.model, &requested_model, &usage);
         Ok(response)
     }
 
@@ -328,14 +460,20 @@ impl LlmClient for BudgetGuard {
     }
 
     async fn complete_stream_metered(&self, request: ChatRequest) -> Result<MeteredStream> {
-        self.check_in(&request.model)?;
-        let model = request.model.clone();
         let prompt_chars = prompt_chars(&request);
+        let mut reservation = self.reserve(&request, prompt_chars)?;
+        let model = request.model.clone();
         let MeteredStream { stream, usage } =
-            self.inner_client.complete_stream_metered(request).await?;
+            match self.inner_client.complete_stream_metered(request).await {
+                Ok(metered) => metered,
+                Err(e) => {
+                    reservation.release();
+                    return Err(e);
+                }
+            };
         let counted = CountedStream {
             inner: stream,
-            guard: self.clone(),
+            reservation,
             model,
             prompt_chars,
             completion_chars: 0,
@@ -349,11 +487,12 @@ impl LlmClient for BudgetGuard {
     }
 }
 
-/// Stream wrapper that charges the guard exactly once: when the inner stream
-/// ends, or when the wrapper is dropped before that.
+/// Stream wrapper that holds the call's reservation and charges the guard
+/// exactly once: when the inner stream ends, or when the wrapper is dropped
+/// before that.
 struct CountedStream {
     inner: CompletionStream,
-    guard: BudgetGuard,
+    reservation: Reservation,
     model: String,
     prompt_chars: usize,
     completion_chars: usize,
@@ -371,7 +510,7 @@ impl CountedStream {
             .usage
             .get()
             .unwrap_or_else(|| estimate_usage(self.prompt_chars, self.completion_chars));
-        self.guard.check_out(&self.model, &self.model, &usage);
+        self.reservation.charge(&self.model, &self.model, &usage);
     }
 }
 
@@ -464,12 +603,11 @@ mod tests {
             },
             Pricing::new(),
         );
-        guard.complete(ChatRequest::simple("m", "a")).await.unwrap();
-        guard.complete(ChatRequest::simple("m", "b")).await.unwrap();
-        let err = guard
-            .complete(ChatRequest::simple("m", "c"))
-            .await
-            .unwrap_err();
+        // Each call reserves 1 prompt + 100 completion tokens and is
+        // charged the 500 the mock reports.
+        guard.complete(req("m", "a", 100)).await.unwrap();
+        guard.complete(req("m", "b", 100)).await.unwrap();
+        let err = guard.complete(req("m", "c", 100)).await.unwrap_err();
         assert!(format!("{err}").contains("tokens"));
     }
 
@@ -690,5 +828,199 @@ mod tests {
             .await
             .unwrap();
         assert!((guard.state().await.dollars_spent - 2.0).abs() < 1e-9);
+    }
+
+    fn req(model: &str, text: &str, max_tokens: u32) -> ChatRequest {
+        ChatRequest {
+            max_tokens: Some(max_tokens),
+            ..ChatRequest::simple(model, text)
+        }
+    }
+
+    /// Takes `delay` to answer with fixed usage; a prompt of `fail` waits for
+    /// `release` and then fails.
+    struct SlowMock {
+        delay: Duration,
+        usage: Usage,
+        calls: std::sync::atomic::AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    impl SlowMock {
+        fn new(delay: Duration, usage: Usage) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                usage,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for SlowMock {
+        async fn complete(&self, request: ChatRequest) -> Result<ChatResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if request.messages[0].content == "fail" {
+                self.release.notified().await;
+                return Err(LlmError::Provider {
+                    status: 500,
+                    body: "overloaded".into(),
+                });
+            }
+            tokio::time::sleep(self.delay).await;
+            Ok(ChatResponse {
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                model: request.model,
+                usage: Some(self.usage),
+            })
+        }
+    }
+
+    /// 1 prompt token (`x` estimates to 1) + 99 completion tokens: 100 tokens,
+    /// the same as the reservation for `req("m", "x", 99)`.
+    const HUNDRED: Usage = Usage {
+        prompt_tokens: 1,
+        completion_tokens: 99,
+        total_tokens: 100,
+    };
+
+    async fn run_concurrently(guard: &BudgetGuard, n: usize) -> usize {
+        let calls = (0..n).map(|_| guard.complete(req("m", "x", 99)));
+        futures::future::join_all(calls)
+            .await
+            .into_iter()
+            .filter(|r| r.is_ok())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_cannot_overshoot_the_dollar_cap() {
+        let mock = SlowMock::new(Duration::from_millis(20), HUNDRED);
+        // $10,000 per million tokens: 100 tokens cost exactly $1, so $5
+        // allows five calls.
+        let guard = BudgetGuard::new(
+            mock.clone(),
+            BudgetCaps {
+                max_dollars: Some(5.0),
+                ..Default::default()
+            },
+            Pricing::new().with_model("m", 10_000.0, 10_000.0),
+        );
+        let ok = run_concurrently(&guard, 20).await;
+        let state = guard.state().await;
+        assert!(ok <= 5, "{ok} calls succeeded");
+        assert_eq!(ok, 5);
+        assert_eq!(mock.calls(), 5);
+        assert!(state.dollars_spent <= 5.0, "spent {}", state.dollars_spent);
+        assert_eq!(state.rejected, 15);
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_cannot_overshoot_the_token_cap() {
+        let mock = SlowMock::new(Duration::from_millis(20), HUNDRED);
+        let guard = BudgetGuard::new(
+            mock.clone(),
+            BudgetCaps {
+                max_tokens: Some(500),
+                ..Default::default()
+            },
+            Pricing::new(),
+        );
+        let ok = run_concurrently(&guard, 20).await;
+        let state = guard.state().await;
+        assert!(ok <= 5, "{ok} calls succeeded");
+        assert_eq!(mock.calls(), ok);
+        assert!(state.tokens_spent <= 500, "spent {}", state.tokens_spent);
+    }
+
+    #[tokio::test]
+    async fn rpm_cap_holds_under_concurrency() {
+        let mock = SlowMock::new(Duration::from_millis(20), HUNDRED);
+        let guard = BudgetGuard::new(
+            mock.clone(),
+            BudgetCaps {
+                max_rpm: Some(5),
+                ..Default::default()
+            },
+            Pricing::new(),
+        );
+        let ok = run_concurrently(&guard, 20).await;
+        assert_eq!(ok, 5);
+        assert_eq!(mock.calls(), 5);
+        let state = guard.state().await;
+        assert_eq!(state.requests, 5);
+        assert_eq!(state.rejected, 15);
+    }
+
+    #[tokio::test]
+    async fn failing_call_releases_its_reservation() {
+        let mock = SlowMock::new(Duration::ZERO, HUNDRED);
+        // Room for one 100-token reservation at a time.
+        let guard = BudgetGuard::new(
+            mock.clone(),
+            BudgetCaps {
+                max_tokens: Some(150),
+                ..Default::default()
+            },
+            Pricing::new(),
+        );
+        let failing = tokio::spawn({
+            let guard = guard.clone();
+            async move { guard.complete(req("m", "fail", 99)).await }
+        });
+        while mock.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // While the first call holds its reservation, a second one is refused.
+        let err = guard.complete(req("m", "x", 99)).await.unwrap_err();
+        assert!(format!("{err}").contains("tokens"), "{err}");
+        mock.release.notify_one();
+        let failed = failing.await.unwrap().unwrap_err();
+        assert!(matches!(failed, LlmError::Provider { status: 500, .. }));
+        // The failure released the reservation and charged nothing.
+        assert_eq!(guard.state().await.tokens_spent, 0);
+        guard.complete(req("m", "x", 99)).await.unwrap();
+        assert_eq!(guard.state().await.tokens_spent, 100);
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_is_charged_its_reservation() {
+        let mock = SlowMock::new(Duration::from_secs(60), HUNDRED);
+        let guard = BudgetGuard::new(mock, BudgetCaps::default(), Pricing::new());
+        let call = guard.complete(req("m", "x", 99));
+        assert!(tokio::time::timeout(Duration::from_millis(10), call)
+            .await
+            .is_err());
+        // The provider may have run it, so the worst case is kept as spent.
+        assert_eq!(guard.state().await.tokens_spent, 100);
+    }
+
+    #[tokio::test]
+    async fn open_stream_holds_its_reservation() {
+        let guard = streaming_guard(
+            None,
+            BudgetCaps {
+                max_tokens: Some(20),
+                ..Default::default()
+            },
+        );
+        // "123456" estimates to 2 prompt tokens; + 10 = 12 reserved.
+        let first = guard.complete_stream(req("m", "123456", 10)).await.unwrap();
+        let second = guard.complete_stream(req("m", "123456", 10)).await;
+        assert!(format!("{}", second.err().unwrap()).contains("tokens"));
+        // Dropped unread: charged 2 prompt tokens, reservation released.
+        assert_eq!(guard.state().await.tokens_reserved, 12);
+        drop(first);
+        let state = guard.state().await;
+        assert_eq!(state.tokens_spent, 2);
+        assert_eq!(state.tokens_reserved, 0);
+        let third = guard.complete_stream(req("m", "123456", 10)).await;
+        assert!(third.is_ok());
     }
 }

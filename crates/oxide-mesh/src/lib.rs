@@ -48,7 +48,7 @@ pub mod tcp;
 
 pub use bus_bridge::{BridgePolicy, BusBridge};
 pub use crdt::{GSet, LwwRegister, PnCounter};
-pub use error::{MeshError, Result};
+pub use error::{DeliveryFailure, MeshError, Result};
 pub use kernel::MeshModule;
 #[cfg(feature = "libp2p")]
 pub use libp2p_mesh::Libp2pMesh;

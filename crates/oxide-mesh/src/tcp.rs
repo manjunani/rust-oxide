@@ -2,8 +2,10 @@
 //!
 //! `TcpMesh` is a thin server: it accepts connections, frames messages as one
 //! JSON-encoded [`PeerMessage`] per line, and publishes each into the supplied
-//! [`LocalMesh`]. The transport is **inbound only**: messages from a remote
-//! peer reach local peers, but nothing is written back to the remote socket.
+//! [`LocalMesh`]. Each remote peer is registered in that mesh under its
+//! `Hello` id, and every message routed to it (Direct, Task, Broadcast, …) is
+//! written back to its socket with the same one-line-per-message framing.
+//! [`TcpClient::recv`] reads those lines on the client side.
 //!
 //! # Connection rules
 //!
@@ -17,7 +19,10 @@
 //!   with another sender id are discarded.
 //! * A line longer than the frame limit ([`MAX_LINE_BYTES`] by default, see
 //!   [`TcpMesh::with_max_line_bytes`]) drops the connection with
-//!   [`MeshError::FrameTooLarge`].
+//!   [`MeshError::FrameTooLarge`]. Outbound messages that would encode to a
+//!   longer line are not sent to the peer (and are logged).
+//! * When the connection ends, its id is released. A newer connection that
+//!   took over the id in the meantime keeps it.
 //!
 //! # Security
 //!
@@ -69,7 +74,8 @@
 //!   shared-secret line and the `Hello` must all arrive within this time of
 //!   the connection being accepted;
 //! * **idle timeout** (default 5 min): a connection that sends no line for
-//!   this long is dropped;
+//!   this long is dropped, and so is one whose socket does not take an
+//!   outbound line within this time;
 //! * **max connections** (default 256): connections over the limit are
 //!   closed as soon as they are accepted.
 
@@ -79,11 +85,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio::time::Instant;
 
 use crate::error::{MeshError, Result};
-use crate::local::LocalMesh;
+use crate::local::{LocalMesh, MeshHandle};
 use crate::message::PeerMessage;
 
 /// Default upper bound for one inbound JSON line, in bytes (1 MiB).
@@ -364,18 +370,22 @@ impl TcpMesh {
     }
 }
 
+type BoxedReader = BufReader<Box<dyn AsyncRead + Send + Unpin>>;
+
 /// Client handle returned by [`TcpMesh::connect`] or [`TcpMesh::connect_tls`].
 #[derive(Clone)]
 pub struct TcpClient {
     inner: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    reader: Arc<Mutex<(BoxedReader, Vec<u8>)>>,
 }
 
 impl TcpClient {
     /// Send the optional secret line, then `hello`, and wrap the stream.
-    async fn start<S>(mut stream: S, secret: Option<&str>, hello: PeerMessage) -> Result<Self>
+    async fn start<S>(stream: S, secret: Option<&str>, hello: PeerMessage) -> Result<Self>
     where
-        S: AsyncWrite + Send + Unpin + 'static,
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let (read_half, mut stream) = tokio::io::split(stream);
         let mut out = String::new();
         if let Some(secret) = secret {
             out.push_str(&serde_json::to_string(&AuthLine {
@@ -386,11 +396,35 @@ impl TcpClient {
         out.push_str(&serde_json::to_string(&hello)?);
         out.push('\n');
         stream.write_all(out.as_bytes()).await?;
+        let reader: Box<dyn AsyncRead + Send + Unpin> = Box::new(read_half);
         Ok(Self {
             inner: Arc::new(Mutex::new(
                 Box::new(stream) as Box<dyn AsyncWrite + Send + Unpin>
             )),
+            reader: Arc::new(Mutex::new((BufReader::new(reader), Vec::new()))),
         })
+    }
+
+    /// Wait for the next message the server routes to this peer. Returns
+    /// `Ok(None)` when the server closed the connection. Lines that are not
+    /// a valid [`PeerMessage`] are skipped; a line longer than
+    /// [`MAX_LINE_BYTES`] fails with [`MeshError::FrameTooLarge`].
+    pub async fn recv(&self) -> Result<Option<PeerMessage>> {
+        let mut guard = self.reader.lock().await;
+        let (reader, buf) = &mut *guard;
+        loop {
+            if !read_line_capped(reader, buf, MAX_LINE_BYTES).await? {
+                return Ok(None);
+            }
+            let line = buf.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(line) {
+                Ok(msg) => return Ok(Some(msg)),
+                Err(e) => tracing::warn!(?e, "tcp client: discarding malformed line"),
+            }
+        }
     }
 
     /// Send `msg` as a single JSON line.
@@ -516,6 +550,10 @@ where
 
 /// Serve one connection. `check` restricts the `Hello` id; `deadline` is
 /// when the handshake (secret + `Hello`) must be complete.
+///
+/// The read side publishes inbound lines into `local`; once the `Hello` is
+/// in, the write side drains the peer's mesh receiver onto the socket. The
+/// connection ends when either side ends, and both stop together.
 async fn handle_connection<S>(
     socket: S,
     local: LocalMesh,
@@ -526,14 +564,61 @@ async fn handle_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(socket);
-    let mut joined: Option<String> = None;
-    let outcome = read_messages(&mut reader, &local, &cfg, &check, deadline, &mut joined).await;
-    // Always release the id this connection registered, also on error.
-    if let Some(id) = joined {
-        let _ = local.leave(&id).await;
+    let (read_half, write_half) = tokio::io::split(socket);
+    let mut reader = BufReader::new(read_half);
+    let mut joined: Option<MeshHandle> = None;
+    let (outbox_tx, outbox_rx) = oneshot::channel();
+    let outcome = tokio::select! {
+        r = read_messages(&mut reader, &local, &cfg, &check, deadline, &mut joined, outbox_tx) => r,
+        w = write_messages(write_half, outbox_rx, &cfg) => w,
+    };
+    // Always release the id this connection registered, also on error, but
+    // only if it is still ours: a newer connection may have taken it over
+    // once our receiver was dropped above.
+    if let Some(handle) = joined {
+        handle.leave().await;
     }
     outcome
+}
+
+/// Write every message routed to this connection's peer to the socket, one
+/// JSON line each. Waits until the `Hello` hands over the peer's receiver;
+/// never finishes before that.
+async fn write_messages<W>(
+    mut writer: W,
+    outbox: oneshot::Receiver<mpsc::Receiver<PeerMessage>>,
+    cfg: &ConnConfig,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let Ok(mut receiver) = outbox.await else {
+        // No session was set up; the read side decides how this ends.
+        return std::future::pending().await;
+    };
+    // `None`: the peer's registration was removed from the mesh.
+    while let Some(msg) = receiver.recv().await {
+        let mut line = serde_json::to_vec(&msg)?;
+        if line.len() > cfg.max_line_bytes {
+            tracing::warn!(
+                from = %msg.sender(),
+                bytes = line.len(),
+                limit = cfg.max_line_bytes,
+                "not sending a message over the frame limit to tcp peer"
+            );
+            continue;
+        }
+        line.push(b'\n');
+        let write = async {
+            writer.write_all(&line).await?;
+            writer.flush().await
+        };
+        match tokio::time::timeout(cfg.limits.idle_timeout, write).await {
+            Ok(res) => res?,
+            Err(_) => return Err(MeshError::Timeout("write")),
+        }
+    }
+    Ok(())
 }
 
 async fn read_messages<R>(
@@ -542,16 +627,19 @@ async fn read_messages<R>(
     cfg: &ConnConfig,
     check: &IdCheck,
     deadline: Instant,
-    joined: &mut Option<String>,
+    joined: &mut Option<MeshHandle>,
+    outbox: oneshot::Sender<mpsc::Receiver<PeerMessage>>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
 {
     let mut line = Vec::new();
     let mut authed = cfg.shared_secret.is_none();
-    // Held for the life of the connection: keeping the receiver alive is
-    // what marks the peer id as in use for `LocalMesh::try_join`.
-    let mut session = None;
+    let mut outbox = Some(outbox);
+    // Set once the `Hello` is in. The peer's receiver goes to the write
+    // side; keeping it alive is what marks the id as in use for
+    // `LocalMesh::try_join`.
+    let mut session: Option<MeshHandle> = None;
     loop {
         // Until the `Hello` is in, the handshake deadline applies; after
         // that, the idle timeout per line.
@@ -592,7 +680,7 @@ where
                 continue;
             }
         };
-        let Some((_peer, handle)) = &session else {
+        let Some(handle) = &session else {
             // First message: must be a Hello with an id nobody holds.
             let PeerMessage::Hello { from, capabilities } = &msg else {
                 return Err(MeshError::Other(anyhow::anyhow!(
@@ -605,9 +693,13 @@ where
             let (peer, handle) = local
                 .try_join(from.clone(), capabilities.clone(), Vec::new())
                 .await?;
-            *joined = Some(from.clone());
+            *joined = Some(handle.clone());
+            if let Some(outbox) = outbox.take() {
+                // The write side only goes away with this future.
+                let _ = outbox.send(peer.receiver);
+            }
             handle.publish(msg).await?;
-            session = Some((peer, handle));
+            session = Some(handle);
             continue;
         };
         if msg.sender() != handle.sender() {
@@ -1153,6 +1245,155 @@ mod tests {
         task.abort();
     }
 
+    /// Start a plain TCP server on an ephemeral port.
+    async fn plain_server(local: &LocalMesh) -> (SocketAddr, tokio::task::JoinHandle<Result<()>>) {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(TcpMesh::new(local.clone()).serve_plain_on(listener));
+        (addr, task)
+    }
+
+    /// Read JSON lines from `reader` until one satisfies `pick`.
+    async fn next_matching<R, T>(
+        reader: &mut R,
+        mut pick: impl FnMut(PeerMessage) -> Option<T>,
+    ) -> T
+    where
+        R: AsyncBufRead + Unpin,
+    {
+        let mut buf = Vec::new();
+        loop {
+            let more = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_line_capped(reader, &mut buf, MAX_LINE_BYTES),
+            )
+            .await
+            .expect("remote peer receives a line in time")
+            .unwrap();
+            assert!(more, "connection closed before the message arrived");
+            if let Ok(msg) = serde_json::from_slice::<PeerMessage>(&buf) {
+                if let Some(found) = pick(msg) {
+                    return found;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_peer_receives_direct_over_tcp() {
+        let local = LocalMesh::new();
+        let (_pa, ha) = local.join("a", caps("x"), vec![]).await.unwrap();
+        let (addr, server) = plain_server(&local).await;
+
+        let (rd, mut wr) = TcpStream::connect(addr).await.unwrap().into_split();
+        let line = format!("{}\n", serde_json::to_string(&hello("b")).unwrap());
+        wr.write_all(line.as_bytes()).await.unwrap();
+        wait_for_peers(&local, 2).await;
+
+        ha.publish(PeerMessage::direct("a", "b", json!({"n": 7})))
+            .await
+            .unwrap();
+        let mut rd = BufReader::new(rd);
+        let payload = next_matching(&mut rd, |m| match m {
+            PeerMessage::Direct { from, to, payload } if from == "a" && to == "b" => Some(payload),
+            _ => None,
+        })
+        .await;
+        assert_eq!(payload, json!({"n": 7}));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_peer_task_round_trip_over_tcp() {
+        let local = LocalMesh::new();
+        let (mut pa, ha) = local.join("a", caps("x"), vec![]).await.unwrap();
+        let (addr, server) = plain_server(&local).await;
+
+        let (rd, mut wr) = TcpStream::connect(addr).await.unwrap().into_split();
+        let line = format!("{}\n", serde_json::to_string(&hello("b")).unwrap());
+        wr.write_all(line.as_bytes()).await.unwrap();
+        wait_for_peers(&local, 2).await;
+
+        ha.publish(PeerMessage::task("a", json!({"do": "sum"})))
+            .await
+            .unwrap();
+        let mut rd = BufReader::new(rd);
+        let task_id = next_matching(&mut rd, |m| match m {
+            PeerMessage::Task { from, task_id, .. } if from == "a" => Some(task_id),
+            _ => None,
+        })
+        .await;
+
+        let result = PeerMessage::Result {
+            from: "b".into(),
+            task_id: task_id.clone(),
+            result: json!(42),
+            ok: true,
+        };
+        let line = format!("{}\n", serde_json::to_string(&result).unwrap());
+        wr.write_all(line.as_bytes()).await.unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), pa.receiver.recv())
+                .await
+                .expect("result arrives in time")
+                .unwrap();
+            if let PeerMessage::Result {
+                from,
+                task_id: id,
+                result,
+                ok,
+            } = msg
+            {
+                assert_eq!(
+                    (from.as_str(), id, result, ok),
+                    ("b", task_id, json!(42), true)
+                );
+                break;
+            }
+        }
+        server.abort();
+    }
+
+    /// A new connection that takes over an id after the old connection's
+    /// receiver is gone must survive the old connection's cleanup.
+    #[tokio::test]
+    async fn reconnect_with_same_id_is_not_evicted_by_old_session_cleanup() {
+        let local = LocalMesh::new();
+        let (_pa, ha) = local.join("a", caps("x"), vec![]).await.unwrap();
+        let (mut old, old_task) = pipe(&local, ConnConfig::default());
+        write_msg(&mut old, &hello("r")).await;
+        wait_for_peers(&local, 2).await;
+
+        // Hold the registry so both writers queue: the new connection's
+        // join first, then the old connection's cleanup.
+        let guard = local.hold_registry_for_test().await;
+        let (mut new, _new_task) = pipe(&local, ConnConfig::default());
+        write_msg(&mut new, &hello("r")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(old); // EOF: the old session ends and drops its receiver.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(guard);
+        old_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            local.peer_count().await,
+            2,
+            "new connection must stay registered"
+        );
+        ha.publish(PeerMessage::direct("a", "r", json!("still here")))
+            .await
+            .unwrap();
+        let mut rd = BufReader::new(new);
+        let payload = next_matching(&mut rd, |m| match m {
+            PeerMessage::Direct { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .await;
+        assert_eq!(payload, json!("still here"));
+    }
+
     /// mTLS: the `Hello` id must be a name in the client certificate.
     #[cfg(feature = "tls")]
     #[tokio::test]
@@ -1192,6 +1433,61 @@ mod tests {
             .await
             .unwrap();
         wait_for_peers(&local, 1).await;
+        task.abort();
+    }
+
+    /// TLS: messages routed to a remote peer reach it over the TLS stream,
+    /// and `TcpClient::recv` reads them.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_remote_peer_receives_direct_via_client_recv() {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let pki = test_pki::Pki::new();
+        let local = LocalMesh::new();
+        let (_pa, ha) = local.join("a", caps("x"), vec![]).await.unwrap();
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(pki.server_plain()));
+        let task = tokio::spawn(TcpMesh::new(local.clone()).serve_tls_on(listener, acceptor));
+
+        let connector = TlsConnector::from(Arc::new(
+            tls_client_config(pki.server_cert.as_bytes()).unwrap(),
+        ));
+        let client = TcpMesh::connect_tls(
+            addr,
+            hello("b"),
+            ServerName::try_from("localhost").unwrap(),
+            connector,
+        )
+        .await
+        .unwrap();
+        wait_for_peers(&local, 2).await;
+
+        ha.publish(PeerMessage::direct("a", "b", json!("over tls")))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .expect("message arrives in time")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&msg, PeerMessage::Direct { from, payload, .. } if from == "a" && *payload == json!("over tls")),
+            "{msg:?}"
+        );
+
+        // The client answers a task through the same connection.
+        ha.publish(PeerMessage::task("a", json!(1))).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg, PeerMessage::Task { .. }), "{msg:?}");
         task.abort();
     }
 
