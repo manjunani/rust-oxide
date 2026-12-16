@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `BudgetGuard` overshoot under concurrency (2026-12-16)
+
+- `BudgetGuard` now reserves each call's worst case (prompt estimate + `max_tokens`, or `DEFAULT_COMPLETION_RESERVE` = 16,000 when unset; change with `with_completion_reserve`) under one lock before sending, so concurrent calls can no longer all pass the check and overshoot the dollar or token cap. After the call the reservation is released and actual usage charged; failed calls are charged nothing, cancelled calls their full reservation. `BudgetState` gains `dollars_reserved` and `tokens_reserved`. Requests whose worst case does not fit the remaining budget are now refused up front, so small token caps need `max_tokens` or a smaller reserve.
+
 ### Changed — project name (2026-12-15)
 
 - The project is now called Ferroagent (was Rust Oxide) in docs, crate descriptions and authors. Crate names (`oxide-*`) and the repository URL are unchanged.
