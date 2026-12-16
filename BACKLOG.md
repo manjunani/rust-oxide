@@ -1,4 +1,4 @@
-# Rust Oxide — Open Backlog
+# Ferroagent — Open Backlog
 
 What is still open. Feature history and definitions of done are in [`docs/ROADMAP.md`](./docs/ROADMAP.md).
 Roadmap items R-02 to R-25 are implemented; R-26 (federated learning) is dropped.

@@ -1,8 +1,46 @@
-# Rust Oxide
+# Ferroagent
+
+*Formerly Rust Oxide. The repository is still `manjunani/rust-oxide`, and the crates keep their `oxide-*` names.*
+
+**Point it at an OpenAPI, GraphQL or gRPC spec and get a typed Rust client, a CLI and working MCP tools for Claude Code and other agents.**
 
 A Rust toolkit for building AI agents: turn API specs (OpenAPI, GraphQL, gRPC) into typed clients, CLIs and MCP tools, drive a browser, cut tokens, mirror remote data into local SQLite, and pass messages between modules and peers.
 
 > **Maturity: pre-1.0, experimental.** One maintainer, no production users yet. APIs will change. It is a set of libraries you compose in your own binary, not an operating system: there is no scheduler, no process isolation and no resource limiting. Read [Known limitations](#known-limitations) before relying on any security-related feature.
+
+## Quickstart: API spec to MCP tools
+
+Three commands take an API spec to tools an agent can call. This uses the Pet Store spec in the repo; swap in your own spec and base URL.
+
+```bash
+git clone https://github.com/manjunani/rust-oxide && cd rust-oxide
+
+# 1. Generate a crate (typed client + CLI + mcp.json) from the spec
+cargo run -p oxide-gen -- --spec crates/oxide-gen/tests/fixtures/petstore.yaml \
+    --output ./generated/petstore
+
+# 2. Build the generated CLI
+(cd generated/petstore && cargo build --release)
+
+# 3. Serve every generated crate under ./generated as MCP tools over stdio
+cargo build -p oxide-mcp-server
+OXIDE_BASE_URL=https://your.api/v1 \
+    ./target/debug/oxide-mcp-server --tools-dir ./generated --pass-env OXIDE_BASE_URL
+```
+
+The server finds `generated/petstore/mcp.json` and exposes `list_pets`, `get_pet` and `create_pet`. Each call runs the generated CLI, which calls the API and returns its JSON.
+
+To use it from Claude Code, register the same command with absolute paths:
+
+```bash
+claude mcp add petstore --env OXIDE_BASE_URL=https://your.api/v1 -- \
+    /abs/path/rust-oxide/target/debug/oxide-mcp-server \
+    --tools-dir /abs/path/rust-oxide/generated --pass-env OXIDE_BASE_URL
+```
+
+Tools start from an almost empty environment, so pass every variable the API needs (base URL, tokens) with `--pass-env`. `--tools-dir` runs programs from that folder: point it only at code you generated or trust. More recipes are in [`USAGE.md`](./USAGE.md).
+
+Not supported yet: OpenAPI 3.1 specs, and API authentication from `securitySchemes` (a credential can only be sent as a header parameter the spec declares). See [Known limitations](#known-limitations).
 
 ## Status
 
@@ -302,7 +340,7 @@ Exposes generated `oxide-gen` CLIs and `oxide-k` bus actions to MCP-compatible a
 | RPC | `rpc.rs` | JSON-RPC 2.0 envelope (`JsonRpcRequest`, `JsonRpcResponse`, `JsonRpcError`, `RpcId`); standard + MCP-specific error codes |
 | Tools | `tool.rs` | `Tool` async trait + `ToolDescriptor`/`ToolInputSchema`; `CliTool` spawns a subprocess (flag-mapped or stdin-JSON, with timeout); `BusTool` sends `Command::Invoke` on a `MessageBus` and awaits the `<method>.{ok,err}` event that carries its correlation id (calls run concurrently); `ToolRegistry` keeps them in a name-keyed map |
 | Server | `server.rs` | `McpServer::handle_line` dispatches `initialize`, `tools/list`, `tools/call`, `ping`, and acknowledges MCP lifecycle notifications. `run_io` is the stdio loop (one JSON request per line) |
-| Binary | `main.rs` | Starts an empty-registry stdio server; designed to be embedded by other Rust Oxide processes that build their own registry |
+| Binary | `main.rs` | Stdio server. `--tools-dir <DIR>` loads every `oxide-gen` `mcp.json` under `DIR` as tools; `--pass-env <NAME>` passes a variable through to them. With no flags it starts with an empty registry, for embedders that build their own |
 
 ### MCP-protocol coverage
 
@@ -400,6 +438,9 @@ wasm-pack build crates/oxide-compress --target nodejs --release
 
 # generate from a spec
 cargo run -p oxide-gen -- --spec <SPEC> --output <DIR> [--kind <K>] [--name <CRATE>]
+
+# serve generated crates as MCP tools
+cargo run -p oxide-mcp-server -- --tools-dir <DIR> [--pass-env <NAME>]
 ```
 
 ## License

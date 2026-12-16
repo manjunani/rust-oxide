@@ -1,6 +1,6 @@
-# Contributing to Rust Oxide
+# Contributing to Ferroagent
 
-Thanks for your interest in pushing Rust Oxide forward. This document covers the contribution workflow, expectations, and the local checks every PR is expected to pass.
+Thanks for your interest in pushing Ferroagent forward. This document covers the contribution workflow, expectations, and the local checks every PR is expected to pass.
 
 ## Code of Conduct
 

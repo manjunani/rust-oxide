@@ -1,4 +1,4 @@
-# Rust Oxide — Architecture
+# Ferroagent — Architecture
 
 Five Mermaid views. Read top-to-bottom for a complete mental model.
 
@@ -57,7 +57,7 @@ The kernel is the single hub. Layer 2 / tooling crates depend on it but not on e
 
 ## 2. Layered architecture (spec model)
 
-The three execution layers from the original Rust Oxide spec, with concrete crates assigned to each.
+The three execution layers from the original Ferroagent spec, with concrete crates assigned to each.
 
 ```mermaid
 flowchart TD
@@ -199,9 +199,9 @@ Swap `MockBackend → ChromiumBackend` and `MockLlmClient → OpenAiClient` to p
 
 ---
 
-## 5. MCP integration — Claude Code talking to Rust Oxide
+## 5. MCP integration — Claude Code talking to Ferroagent
 
-How an external agent runtime (Claude Code, Cursor, any MCP client) invokes Rust Oxide capabilities.
+How an external agent runtime (Claude Code, Cursor, any MCP client) invokes Ferroagent capabilities.
 
 ```mermaid
 sequenceDiagram

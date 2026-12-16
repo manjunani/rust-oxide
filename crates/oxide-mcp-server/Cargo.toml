@@ -6,7 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP (Model Context Protocol) server for Rust Oxide. Exposes oxide-gen generated CLIs and oxide-browser-sh / oxide-k bus actions as callable tools over stdio JSON-RPC, with optional Streamable HTTP, SSE and WebSocket transports."
+description = "MCP (Model Context Protocol) server for Ferroagent. Exposes oxide-gen generated CLIs and oxide-browser-sh / oxide-k bus actions as callable tools over stdio JSON-RPC, with optional Streamable HTTP, SSE and WebSocket transports."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-mcp-server"
+keywords = ["mcp", "model-context", "llm", "agent", "json-rpc"]
+categories = ["development-tools", "command-line-utilities", "network-programming"]
 
 [lib]
 name = "oxide_mcp_server"
@@ -27,6 +32,7 @@ tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
 heck = { workspace = true }
+clap = { workspace = true }
 
 oxide-k = { path = "../oxide-k", version = "0.3.0" }
 axum = { workspace = true, optional = true }

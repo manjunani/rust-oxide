@@ -1,6 +1,6 @@
 //! # Oxide Kernel (`oxide-k`)
 //!
-//! The `oxide-k` crate is the central micro-kernel of the Rust Oxide Agent-Native OS.
+//! The `oxide-k` crate is the central micro-kernel of the Ferroagent agent toolkit.
 //! It orchestrates modules, mediates inter-module communication through a
 //! message bus, and maintains a global state registry backed by SQLite.
 //!

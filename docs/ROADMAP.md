@@ -1,4 +1,4 @@
-# Rust Oxide — Execution Roadmap
+# Ferroagent — Execution Roadmap
 
 > **Status, 2026-12-09.** R-02 to R-25 are implemented. R-26 is dropped. R-01 was overtaken: the first tag was `v0.3.0`. This file is now the history of the feature build-out; open work is in [`BACKLOG.md`](../BACKLOG.md). Two items shipped narrower than their definition of done below, see the notes under Phase 4. `v1.0` is no longer tied to this checklist; it depends on the backlog.
 
@@ -118,7 +118,7 @@ Sequence-sensitive. R-18 before R-19 (encryption first, then ACL on top).
 |----|------|--------|-----|
 | R-26 | New crate `oxide-fed` | XL | Defines `ModelWeights` CRDT (per-parameter `LwwRegister<f32>` or vector merge); `Aggregator::round(local_grad) -> global_weights`; trains a toy MNIST CNN across 3 peers using the mesh transport and demonstrates convergence within 2× single-node baseline. |
 
-**Exit criteria:** Rust Oxide can run a real federated-learning round end-to-end without leaving the SDK.
+**Exit criteria:** Ferroagent can run a real federated-learning round end-to-end without leaving the SDK.
 
 ---
 

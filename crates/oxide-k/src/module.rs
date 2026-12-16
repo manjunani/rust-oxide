@@ -7,7 +7,7 @@
 //! two complementary traits:
 //!
 //! * [`Module`] – implemented by native, in-process Rust modules. Used for the
-//!   Layer 1 "Native Core" components in the Rust Oxide architecture (network
+//!   Layer 1 "Native Core" components in the Ferroagent architecture (network
 //!   stack, SQLite engine, etc.).
 //! * [`WasmModule`] – implemented by WebAssembly plugins. Used for the Layer 2
 //!   sandboxed components (extractors, parsers, `oxide-compress`, etc.).

@@ -6,7 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Token-compression primitives for Rust Oxide (field selection, metadata stripping, semantic chunking). Compiles to WASM."
+description = "Token-compression primitives for Ferroagent (field selection, metadata stripping, semantic chunking). Compiles to WASM."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-compress"
+keywords = ["llm", "tokens", "compression", "wasm", "ai"]
+categories = ["text-processing", "wasm"]
 
 [lib]
 # `cdylib` is required for `wasm-pack` to produce a `.wasm` artifact, while

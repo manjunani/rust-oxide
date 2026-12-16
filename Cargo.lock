@@ -3479,6 +3479,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "clap",
  "futures",
  "heck",
  "hyper",

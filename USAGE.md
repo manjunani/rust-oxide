@@ -1,4 +1,4 @@
-# How to Use Rust Oxide
+# How to Use Ferroagent
 
 A practical, no-marketing tour of what each crate does, how to drive it, and what it deliberately does **not** do. If `README.md` is the spec, this is the operator's manual.
 
@@ -6,7 +6,7 @@ A practical, no-marketing tour of what each crate does, how to drive it, and wha
 
 ## 1. What it is, in one paragraph
 
-Rust Oxide is a set of nine cooperating Rust crates (pre-1.0, experimental) that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
+Ferroagent is a set of nine cooperating Rust crates (pre-1.0, experimental) that give an AI agent a Unix-like toolbox for the digital world: turn API specs into typed clients, drive real or simulated browsers with self-healing, mirror remote data into local SQLite for cross-service SQL, talk to LLMs, link facts into a knowledge graph, gossip between peers, and expose any of it to MCP-compatible runtimes. There is no daemon and no GUI. You compose the pieces in Rust code (or drive the generated CLIs from any language).
 
 ---
 
@@ -19,7 +19,7 @@ Rust Oxide is a set of nine cooperating Rust crates (pre-1.0, experimental) that
 | `oxide-gen` | Take an OpenAPI 3.x YAML/JSON, a GraphQL SDL, or a `.proto` file → emit a self-contained Rust crate with types, `reqwest` client (or `tonic` client built by a generated `build.rs`, needs `protoc`), GraphQL subscriptions over WebSocket, `clap` CLI, `SKILL.md`, `mcp.json`, `module.json` | Parse full proto3 (`oneof`, `map` and `option` lines are skipped; imports are not followed); model `oneOf`/`anyOf` and deep refs (they fall back to `serde_json::Value`). Not yet tried on large public specs |
 | `oxide-browser-sh` | Navigate, click, type, scroll, screenshot, extract Markdown — using real headless Chromium (`chromium` feature) **or** a scraper-backed `MockBackend`. Resolve `Selector::Role` / `Selector::Text` via CDP `Accessibility.getFullAXTree` (with HTML synthesis fallback). XPath selectors and iframe scoping on the Chromium backend. Self-heal via rules or via an LLM | XPath on the mock backend (never matches); flows that depend on precise timing |
 | `oxide-mirror` | Pull deltas from anything implementing `SyncSource`, persist them to SQLite with full provenance, run **read-only** SQL across all mirrored tables, resolve conflicts with `LastWriteWins` / `HighestConfidence` / `KeepLocal` / `MergeJson`, migrate the schema with `migrate_to`, drain live `subscribe` streams | Write back to the source |
-| `oxide-llm-orchestrator` | Call any OpenAI-compatible `/v1/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM, …); stream tokens; pass tool definitions and read tool calls; cap dollars, tokens and requests per minute with `BudgetGuard`; summarise text; analyse errors; act as a healing strategy for the browser | Call the Anthropic Messages API natively |
+| `oxide-llm-orchestrator` | Call any OpenAI-compatible `/v1/chat/completions` endpoint (OpenAI, OpenRouter, Ollama, vLLM, …); stream tokens; pass tool definitions and read tool calls; cap dollars, tokens and requests per minute with `BudgetGuard`; summarise text; analyse errors; act as a healing strategy for the browser; call the Anthropic Messages API with `AnthropicClient` | See [Known limitations](./README.md#known-limitations) |
 | `oxide-mcp-server` | Speak MCP JSON-RPC over stdio, SSE (`sse` feature) or WebSocket (`websocket` feature). Expose subprocess CLIs (`CliTool`) and kernel bus methods (`BusTool`) as MCP tools. Auto-load tools from generated `mcp.json` files with `ToolRegistry::load_dir` | Sandbox the subprocesses it starts; authenticate network clients; MCP resources and prompts |
 | `oxide-graph` | Build a knowledge graph of typed nodes + labelled edges in memory, in SQLite (`persist` feature) or in Neo4j (`neo4j` feature, experimental); ingest mirrored records (foreign-key strings auto-become edges); query by label + property; traverse BFS | Rich query language; the Neo4j adapter is only tested against a local container |
 | `oxide-mesh` | Spin up an in-process peer fabric over `tokio::mpsc`, a JSON-line TCP transport with optional TLS (`tls` feature), or libp2p gossip (`libp2p` feature, experimental). Send `Hello` / `Broadcast` / `Direct` / `Task` / `Result` messages. Maintain `GSet`, `LwwRegister`, `PnCounter` CRDTs | Authorize what a connected peer may ask for; federate ML weights (dropped, see `docs/ROADMAP.md`) |
@@ -194,7 +194,14 @@ Add it to Claude Code's `mcp.json`:
 }
 ```
 
-(The shipped `oxide-mcp-server` binary starts with an empty registry; embed it in a small launcher binary that registers your tools first. Auto-discovery from generated `mcp.json` files is on the backlog.)
+To serve generated crates without writing a launcher, run the shipped binary with `--tools-dir`: it loads every `mcp.json` that `oxide-gen` emitted under that folder (build each generated crate first). Pass the variables the tools need with `--pass-env`, because tools start from an almost empty environment:
+
+```bash
+OXIDE_BASE_URL=https://my.api/ \
+    ./target/debug/oxide-mcp-server --tools-dir ./generated --pass-env OXIDE_BASE_URL
+```
+
+With no flags the binary starts with an empty registry, for code that builds its own as above.
 
 ### F. Knowledge graph from mirror records
 

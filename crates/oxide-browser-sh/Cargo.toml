@@ -6,7 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Self-healing AI-driven browser automation for Rust Oxide. Built on chromiumoxide with accessibility-tree-first targeting, an LLM-friendly feedback loop, and token-efficient Markdown extraction via oxide-compress."
+description = "Self-healing AI-driven browser automation for Ferroagent. Built on chromiumoxide with accessibility-tree-first targeting, an LLM-friendly feedback loop, and token-efficient Markdown extraction via oxide-compress."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-browser-sh"
+keywords = ["browser", "automation", "chromium", "agent", "scraping"]
+categories = ["web-programming", "development-tools::testing"]
 
 [lib]
 name = "oxide_browser_sh"
