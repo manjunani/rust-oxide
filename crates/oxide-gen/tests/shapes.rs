@@ -43,7 +43,7 @@ fn list_and_enum_query_parameters_are_serialised() {
         // Plain values keep the direct form.
         "if let Some(v) = limit.as_ref() { req = req.query(&[(\"limit\", v.to_string())]); }",
         "if let Some(p) = x_kinds.as_ref() { req = req.header(\"X-Kinds\", Self::oxide_param_values(p).join(\",\")); }",
-        "kinds = Self::oxide_param_values(&kinds).join(\",\")",
+        "kinds = Self::oxide_path_segment(&Self::oxide_param_values(&kinds).join(\",\"))?",
         "fn oxide_param_values<T: Serialize>(value: &T) -> Vec<String> {",
     ] {
         assert!(lib.contains(line), "missing `{line}`\n{lib}");
@@ -84,7 +84,7 @@ fn referenced_and_path_level_parameters_are_resolved() {
     );
     for line in [
         "pub async fn get_repo(&self, repo: String, owner: String) -> anyhow::Result<Repo> {",
-        "let url = format!(\"{base}/repos/{owner}/{repo}\", base = self.base_url, owner = owner, repo = repo);",
+        "let url = format!(\"{base}/repos/{owner}/{repo}\", base = self.base_url, owner = Self::oxide_path_segment(&owner.to_string())?, repo = Self::oxide_path_segment(&repo.to_string())?);",
         "pub async fn edit_repo(&self, owner: String, body: Repo) -> anyhow::Result<Repo> {",
     ] {
         assert!(lib.contains(line), "missing `{line}`\n{lib}");

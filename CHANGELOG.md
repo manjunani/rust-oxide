@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ingest_record` gives each reference edge a deterministic id (`ingest_edge_id(from, label, to)`), so re-ingesting a record is idempotent, and it removes the edges an earlier ingest of that record made that it no longer has (changed or dropped foreign keys). A string is a reference only in the form `<resource>:<id>` with a known resource: one listed in the new `ingest_record_with` / `IngestOptions::resources` (also the `resources` field of the bus `ingest` method), or, by default, only when it names a non-placeholder node already in the graph. `"Error: timeout"`, `"12:34"` and `"mailto:x"` now stay properties, and every field, references included, is kept in the node's properties. `add_edge` with an existing id now replaces the edge in every index (in-memory, SQLite and Neo4j stores); new `GraphStore::remove_edge`. Graphs ingested by earlier versions keep their old random-id edges until rebuilt.
 
+### Added — `oxide-toolset` (2026-12-15)
+
+- New crate and binary: serves a tool registry as three MCP tools, `search_tools` (BM25 over names, descriptions and parameters, with API word aliases such as repository → repo), `describe_tool` and `call_tool` (keeps chosen `fields`, drops nulls, caps the reply at `max_chars`). On the GitHub REST spec (1,295 tools) the `tools/list` reply drops from 188,864 to 312 tokens (o200k); see `docs/toolset-benchmarks.md`.
+
+### Fixed — generated clients (2026-12-15)
+
+- Path parameters are percent-encoded as one segment, and `""`, `.` and `..` are refused, so a value like `../../admin?x=1` can no longer reach another endpoint or add a query.
+- An empty response body (204 No Content) is a success: `()` and `Option<T>` return types read it as `null`. A non-2xx response is an error that keeps the status and up to 4 KiB of the body.
+- GraphQL: a field that comes back `null` next to `errors` is an error with those errors, not `None`.
+- The CLI takes enum and string-alias flag values plainly (`--view=full`), as well as JSON.
+
+### Added — auth and OpenAPI 3.1 (2026-12-15)
+
+- `securitySchemes` are parsed: API keys (header, query, cookie), HTTP bearer and basic, OAuth 2 and OpenID Connect (as bearer). Generated clients gain `with_credential` and `with_env_credentials`; the CLI reads each credential from `<API>_<SCHEME>` in its environment, never from flags.
+- `mcp.json` lists the environment variables the CLI reads (`env`), and `ToolRegistry::load_manifest` passes exactly those through to the tool. `mcp.json` is documented as Ferroagent's own manifest, not a Claude Code config file.
+- OpenAPI 3.1 documents are rewritten to the 3.0 shape before parsing (`type` lists with `null`, `const`, numeric exclusive bounds, schema `examples`, 3.1-only top-level keys).
+
 ### Changed — project name (2026-12-15)
 
 - The project is now called Ferroagent (was Rust Oxide) in docs, crate descriptions and authors. Crate names (`oxide-*`) and the repository URL are unchanged.

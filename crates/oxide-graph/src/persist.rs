@@ -22,8 +22,13 @@ impl PersistentGraph {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .unwrap()
             .create_if_missing(true);
+        // In-memory SQLite dies with its connection: keep exactly one alive
+        // forever (sqlx would otherwise reap it after idle_timeout/max_lifetime).
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
             .await
             .map_err(|e| GraphError::Other(e.into()))?;
@@ -372,6 +377,19 @@ impl GraphStore for PersistentGraph {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn in_memory_pool_never_reaps_its_only_connection() {
+        // An in-memory SQLite database lives only as long as its connection.
+        // sqlx defaults (min 0, idle_timeout 10 min, max_lifetime 30 min)
+        // would silently drop it, and with it every table and row.
+        let s = PersistentGraph::in_memory().await.unwrap();
+        let opts = s.pool.options();
+        assert_eq!(opts.get_max_connections(), 1);
+        assert_eq!(opts.get_min_connections(), 1);
+        assert_eq!(opts.get_idle_timeout(), None);
+        assert_eq!(opts.get_max_lifetime(), None);
+    }
 
     #[tokio::test]
     async fn upsert_and_query_by_label() {

@@ -3543,6 +3543,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxide-toolset"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "oxide-compress",
+ "oxide-mcp-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiktoken-rs",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "oxide-wasm"
 version = "0.1.0"
 

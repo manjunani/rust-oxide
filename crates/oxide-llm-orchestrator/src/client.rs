@@ -6,6 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use crate::anthropic::SseDecoder;
 use crate::error::{LlmError, Result};
 
 /// The role of a [`ChatMessage`].
@@ -491,49 +492,45 @@ impl OpenAiClient {
             });
         }
 
-        // OpenAI SSE format: `data: {…}\n\n`, terminated by `data: [DONE]`.
-        // We accumulate bytes across chunks, drain complete events at each
-        // step, and yield one `delta.content` string per emit. Malformed
-        // events are silently skipped — provider quirks shouldn't tear
-        // down the stream.
-        let state = (resp.bytes_stream(), String::new(), usage);
-        let stream = futures::stream::unfold(state, |(mut bytes, mut buffer, usage)| async move {
+        // OpenAI SSE format: `data: {…}\n\n` (or `\r\n\r\n`), terminated by
+        // `data: [DONE]`. Bytes are buffered across network chunks and only
+        // complete events are decoded, so a multi-byte character split
+        // between two chunks survives. One `delta.content` string is yielded
+        // per emit. Malformed events are silently skipped — provider quirks
+        // shouldn't tear down the stream.
+        let state = (resp.bytes_stream(), SseDecoder::default(), usage);
+        let stream = futures::stream::unfold(state, |(mut bytes, mut decoder, usage)| async move {
             loop {
-                if let Some(event) = take_event(&mut buffer) {
-                    for line in event.lines() {
-                        let Some(payload) = line.strip_prefix("data: ") else {
-                            continue;
-                        };
-                        let payload = payload.trim();
-                        if payload == "[DONE]" || payload.is_empty() {
-                            continue;
-                        }
-                        let value: serde_json::Value = match serde_json::from_str(payload) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        if let (Some(slot), Some(reported)) = (&usage, usage_from_chunk(&value)) {
-                            slot.set(reported);
-                        }
-                        if let Some(content) = value
-                            .get("choices")
-                            .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("delta"))
-                            .and_then(|d| d.get("content"))
-                            .and_then(|c| c.as_str())
-                        {
-                            if !content.is_empty() {
-                                return Some((Ok(content.to_string()), (bytes, buffer, usage)));
-                            }
+                if let Some(payload) = decoder.next_data() {
+                    let payload = payload.trim();
+                    if payload == "[DONE]" || payload.is_empty() {
+                        continue;
+                    }
+                    let value: serde_json::Value = match serde_json::from_str(payload) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    if let (Some(slot), Some(reported)) = (&usage, usage_from_chunk(&value)) {
+                        slot.set(reported);
+                    }
+                    if let Some(content) = value
+                        .get("choices")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("delta"))
+                        .and_then(|d| d.get("content"))
+                        .and_then(|c| c.as_str())
+                    {
+                        if !content.is_empty() {
+                            return Some((Ok(content.to_string()), (bytes, decoder, usage)));
                         }
                     }
                     continue;
                 }
                 use futures::StreamExt;
                 match bytes.next().await {
-                    Some(Ok(b)) => buffer.push_str(&String::from_utf8_lossy(b.as_ref())),
+                    Some(Ok(b)) => decoder.push(b.as_ref()),
                     Some(Err(e)) => {
-                        return Some((Err(LlmError::Http(e)), (bytes, buffer, usage)));
+                        return Some((Err(LlmError::Http(e)), (bytes, decoder, usage)));
                     }
                     None => return None,
                 }
@@ -600,11 +597,6 @@ fn usage_from_chunk(chunk: &serde_json::Value) -> Option<Usage> {
         total_tokens: count("total_tokens")
             .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
     })
-}
-
-fn take_event(buffer: &mut String) -> Option<String> {
-    let idx = buffer.find("\n\n")?;
-    Some(buffer.drain(..idx + 2).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -707,13 +699,14 @@ mod tests {
     }
 
     #[test]
-    fn sse_take_event_splits_on_blank_line() {
-        let mut buf = String::from("data: a\n\ndata: b\n\n");
-        let first = super::take_event(&mut buf).unwrap();
-        assert!(first.contains("data: a"));
-        let second = super::take_event(&mut buf).unwrap();
-        assert!(second.contains("data: b"));
-        assert!(super::take_event(&mut buf).is_none());
+    fn sse_decoder_splits_on_lf_and_crlf_blank_lines() {
+        let mut decoder = SseDecoder::default();
+        decoder.push(b"data: a\n\ndata: b\r\n\r\ndata: caf\xc3");
+        assert_eq!(decoder.next_data().as_deref(), Some("a"));
+        assert_eq!(decoder.next_data().as_deref(), Some("b"));
+        assert!(decoder.next_data().is_none());
+        decoder.push(b"\xa9\n\n");
+        assert_eq!(decoder.next_data().as_deref(), Some("café"));
     }
 
     #[test]
@@ -778,6 +771,95 @@ mod tests {
             serde_json::from_slice(&received[head_end..head_end + length]).unwrap()
         });
         (base_url, server)
+    }
+
+    /// Local HTTP server that answers one request with an SSE body written
+    /// as the given separate network chunks (with a pause between them, so
+    /// the client sees them as separate reads).
+    async fn serve_sse_chunks(chunks: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&received[..head_end]).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            while received.len() < head_end + length {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&buf[..n]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in chunks {
+                socket.write_all(&chunk).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            socket.shutdown().await.ok();
+        });
+        base_url
+    }
+
+    async fn collect_openai_stream(base_url: String) -> String {
+        use futures::StreamExt;
+        let client = OpenAiClient::new(base_url, None, "m").unwrap();
+        let stream = client
+            .complete_stream(ChatRequest::simple("m", "hi"))
+            .await
+            .unwrap();
+        let parts: Vec<_> = stream.collect().await;
+        parts.into_iter().map(|p| p.unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn openai_stream_keeps_multibyte_chars_split_across_chunks() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"café \"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"🎉 ₹\"}}]}\n\n\
+                    data: [DONE]\n\n"
+            .as_bytes();
+        // Cut inside the two bytes of 'é', then inside the four of '🎉'.
+        let e_at = body.windows(2).position(|w| w == "é".as_bytes()).unwrap() + 1;
+        let party = "🎉".as_bytes();
+        let p_at = body.windows(4).position(|w| w == party).unwrap() + 2;
+        let chunks = vec![
+            body[..e_at].to_vec(),
+            body[e_at..p_at].to_vec(),
+            body[p_at..].to_vec(),
+        ];
+        let text = collect_openai_stream(serve_sse_chunks(chunks).await).await;
+        assert_eq!(text, "café 🎉 ₹");
+    }
+
+    #[tokio::test]
+    async fn openai_stream_accepts_crlf_framed_events() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\r\n\r\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\", world\"}}]}\r\n\r\n\
+                    data: [DONE]\r\n\r\n"
+            .as_bytes();
+        // Cut between the `\r\n` and `\r\n` of the first separator too.
+        let mid = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
+        let chunks = vec![body[..mid].to_vec(), body[mid..].to_vec()];
+        let text = collect_openai_stream(serve_sse_chunks(chunks).await).await;
+        assert_eq!(text, "Hello, world");
     }
 
     #[tokio::test]

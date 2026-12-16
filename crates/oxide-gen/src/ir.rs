@@ -38,6 +38,50 @@ pub struct ApiSpec {
     /// `protoc`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<ProtoBundle>,
+    /// How the API authenticates requests (OpenAPI `securitySchemes`).
+    /// Each scheme reads its credential from its own environment variable
+    /// in the generated CLI; the library takes it through
+    /// `Client::with_credential`. Empty for APIs without auth and for
+    /// GraphQL / gRPC specs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthScheme>,
+}
+
+/// One way the API accepts a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthScheme {
+    /// The scheme's key in the spec (`api_key`, `bearerAuth`).
+    pub name: String,
+    /// Environment variable the generated CLI reads the credential from,
+    /// e.g. `PET_STORE_API_KEY`. Always `[A-Z0-9_]`.
+    pub env_var: String,
+    /// Where the credential goes on the request.
+    pub kind: AuthKind,
+}
+
+/// Where an [`AuthScheme`]'s credential is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "in", rename_all = "snake_case")]
+pub enum AuthKind {
+    /// API key in a request header.
+    Header {
+        /// Header name.
+        name: String,
+    },
+    /// API key in the query string.
+    Query {
+        /// Query parameter name.
+        name: String,
+    },
+    /// API key in a cookie.
+    Cookie {
+        /// Cookie name.
+        name: String,
+    },
+    /// `Authorization: Bearer <token>` (HTTP bearer, OAuth 2, OpenID Connect).
+    Bearer,
+    /// `Authorization: Basic ...`; the credential is `user:password`.
+    Basic,
 }
 
 /// Compiled protobuf descriptors plus the names needed to refer to the

@@ -263,6 +263,7 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         operations,
         raw_spec: None,
         proto: None,
+        auth: Vec::new(),
     })
 }
 
