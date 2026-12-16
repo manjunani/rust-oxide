@@ -184,7 +184,7 @@ jobs:
         run: |
           set -euo pipefail
           for crate in oxide-k oxide-compress oxide-gen oxide-browser-sh \
-                       oxide-mirror oxide-llm-orchestrator oxide-mcp-server \
+                       oxide-mirror oxide-llm-orchestrator oxide-mcp-server oxide-toolset \
                        oxide-graph oxide-mesh; do
             log="$(mktemp)"
             if (cd "crates/${crate}" && cargo publish) 2>&1 | tee "${log}"; then
