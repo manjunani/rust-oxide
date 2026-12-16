@@ -138,9 +138,15 @@ impl GraphStore for PersistentGraph {
             return Err(GraphError::UnknownNode(edge.to));
         }
 
+        // An edge with the same id is replaced, endpoints included.
         sqlx::query(
             r#"INSERT INTO edges (id, source, target, label, properties)
-               VALUES (?1, ?2, ?3, ?4, ?5)"#,
+               VALUES (?1, ?2, ?3, ?4, ?5)
+               ON CONFLICT(id) DO UPDATE SET
+                 source = excluded.source,
+                 target = excluded.target,
+                 label = excluded.label,
+                 properties = excluded.properties"#,
         )
         .bind(&edge.id)
         .bind(&edge.from)
@@ -153,6 +159,15 @@ impl GraphStore for PersistentGraph {
 
         tx.commit().await.map_err(|e| GraphError::Other(e.into()))?;
         Ok(edge.id)
+    }
+
+    async fn remove_edge(&self, id: &EdgeId) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM edges WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| GraphError::Other(e.into()))?;
+        Ok(done.rows_affected() > 0)
     }
 
     async fn get_node(&self, id: &NodeId) -> Result<Option<Node>> {
@@ -417,5 +432,29 @@ mod tests {
         g.upsert_node(Node::new("b", "n")).await.unwrap();
         g.add_edge(Edge::new("a", "b", "x")).await.unwrap();
         assert_eq!(g.stats().await.unwrap(), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn readded_edge_id_leaves_no_stale_index() {
+        let g = PersistentGraph::in_memory().await.unwrap();
+        crate::graph::readded_edge_id_leaves_no_stale_index(&g).await;
+    }
+
+    #[tokio::test]
+    async fn reingest_is_idempotent() {
+        let g = PersistentGraph::in_memory().await.unwrap();
+        crate::ingest::scenarios::reingest_is_idempotent(&g).await;
+    }
+
+    #[tokio::test]
+    async fn changed_foreign_key_moves_the_edge() {
+        let g = PersistentGraph::in_memory().await.unwrap();
+        crate::ingest::scenarios::changed_foreign_key_moves_the_edge(&g).await;
+    }
+
+    #[tokio::test]
+    async fn colon_strings_stay_properties() {
+        let g = PersistentGraph::in_memory().await.unwrap();
+        crate::ingest::scenarios::colon_strings_stay_properties(&g).await;
     }
 }
