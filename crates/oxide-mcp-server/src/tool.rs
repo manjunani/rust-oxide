@@ -695,6 +695,12 @@ impl ToolRegistry {
         let manifest: McpManifest = serde_json::from_str(&raw)?;
         let crate_dir = manifest_path.parent().unwrap_or(std::path::Path::new("."));
         let mut count = 0usize;
+        let env_keys: Vec<String> = manifest
+            .env
+            .iter()
+            .filter(|k| is_env_var_name(k))
+            .cloned()
+            .collect();
         for tool_spec in manifest.tools {
             let bin_name = tool_spec
                 .command
@@ -729,6 +735,9 @@ impl ToolRegistry {
             };
             let mut cli = CliTool::new(descriptor, bin_path, vec![subcommand]);
             for key in &self.pass_env {
+                cli = cli.inherit_env(key.clone());
+            }
+            for key in &env_keys {
                 cli = cli.inherit_env(key.clone());
             }
             self.register(std::sync::Arc::new(cli));
@@ -814,7 +823,21 @@ struct McpManifest {
     #[allow(dead_code)]
     name: String,
     command: String,
+    /// Environment variables the generated CLI reads (base URL, API
+    /// credentials). They are passed through from the server's environment.
+    #[serde(default)]
+    env: Vec<String>,
     tools: Vec<McpToolSpec>,
+}
+
+/// `true` for a plain environment variable name (`[A-Z0-9_]`, not starting
+/// with a digit). Other names in a manifest's `env` list are ignored.
+fn is_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 #[derive(serde::Deserialize)]
@@ -1118,6 +1141,52 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unexpected argument"), "{err}");
+    }
+
+    /// A manifest's `env` list (and `pass_env`) reach the tool process;
+    /// names that are not plain `[A-Z0-9_]` are ignored, and nothing else
+    /// from the server's environment leaks through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_env_reaches_the_tool_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let script = crate_dir.join("vault-cli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"{\\\"key\\\": \\\"$OXIDE_TEST_VAULT_KEY\\\", \\\"url\\\": \\\"$OXIDE_TEST_BASE\\\", \\\"other\\\": \\\"$OXIDE_TEST_OTHER\\\"}\"\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = serde_json::json!({
+            "name": "vault",
+            "command": "vault-cli",
+            "env": ["OXIDE_TEST_VAULT_KEY", "not a name", "1BAD"],
+            "tools": [{ "name": "get_item", "subcommand": "get-item" }]
+        });
+        std::fs::write(crate_dir.join("mcp.json"), manifest.to_string()).unwrap();
+        // SAFETY: these variable names are used by this test only.
+        unsafe {
+            std::env::set_var("OXIDE_TEST_VAULT_KEY", "k-1");
+            std::env::set_var("OXIDE_TEST_BASE", "http://b");
+            std::env::set_var("OXIDE_TEST_OTHER", "leak");
+        }
+        let mut reg = ToolRegistry::new();
+        reg.pass_env("OXIDE_TEST_BASE");
+        assert_eq!(reg.load_dir(tmp.path()).unwrap(), 1);
+        let out = reg
+            .get("get_item")
+            .unwrap()
+            .invoke(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out["key"], "k-1");
+        assert_eq!(out["url"], "http://b");
+        assert_eq!(out["other"], "");
     }
 
     #[tokio::test]

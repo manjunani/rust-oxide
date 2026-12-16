@@ -1,0 +1,73 @@
+openapi: 3.1.0
+info:
+  title: Vault Items
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://vault.example.com/v1
+security:
+  - apiKey: []
+  - bearer: []
+paths:
+  /items/{itemId}:
+    get:
+      operationId: getItem
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: view
+          in: query
+          schema:
+            $ref: '#/components/schemas/View'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Item'
+    delete:
+      operationId: deleteItem
+      parameters:
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: deleted
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    bearer:
+      type: http
+      scheme: bearer
+    clientCert:
+      type: mutualTLS
+  schemas:
+    View:
+      type: string
+      enum: [summary, full]
+    Item:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        note:
+          type: [string, "null"]
+          examples: ["a note"]
+        kind:
+          const: item
+        score:
+          type: number
+          exclusiveMinimum: 0

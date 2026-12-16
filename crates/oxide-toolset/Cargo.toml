@@ -1,0 +1,39 @@
+[package]
+name = "oxide-toolset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lean MCP toolsets for Ferroagent: serve hundreds of generated API tools as three (search, describe, call), with trimmed, size-capped replies, so tool definitions stop filling the agent's context."
+readme.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/oxide-toolset"
+keywords = ["mcp", "llm", "agent", "tools", "context"]
+categories = ["development-tools", "command-line-utilities"]
+
+[lib]
+name = "oxide_toolset"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oxide-toolset"
+path = "src/main.rs"
+
+[dependencies]
+oxide-mcp-server = { path = "../oxide-mcp-server", version = "0.3.0" }
+oxide-compress = { path = "../oxide-compress", version = "0.3.0" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros"] }
+tempfile = "3.12"
+tiktoken-rs = "0.12"
