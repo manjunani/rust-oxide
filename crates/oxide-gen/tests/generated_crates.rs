@@ -30,6 +30,11 @@ fn cargo_test_in(dir: &Path) -> std::process::ExitStatus {
 /// request head and body, and answers with `response` as JSON.
 const MOCK_SERVER: &str = r#"
 async fn serve_once(response: &'static str) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+    serve_status("200 OK", response).await
+}
+
+/// Like `serve_once`, with the given status line (`"204 No Content"`).
+async fn serve_status(status: &'static str, response: &'static str) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -59,7 +64,8 @@ async fn serve_once(response: &'static str) -> (String, tokio::task::JoinHandle<
             buf.extend_from_slice(&chunk[..n]);
         }
         let reply = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            status,
             response.len(),
             response
         );
@@ -409,6 +415,14 @@ async fn null_answer_for_a_nullable_field_is_none() {
 }
 
 #[tokio::test]
+async fn graphql_errors_with_a_null_field_are_an_error() {
+    let (url, server) = serve_once(r#"{"data":{"user":null},"errors":[{"message":"not authorised"}]}"#).await;
+    let err = Client::new(url).user("1".into()).await.unwrap_err();
+    assert!(err.to_string().contains("not authorised"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn mutation_uses_the_mutation_keyword_and_nested_selection() {
     let (url, server) = serve_once(
         r#"{"data":{"createPost":{"id":"9","title":"T","body":"B","author":{"id":"1","name":"Ann","role":"MEMBER"}}}}"#,
@@ -459,4 +473,96 @@ fn graphql_queries_reach_the_server_with_selection_sets() {
 #[test]
 fn clashing_names_compile_and_keep_wire_names() {
     generate_and_test("clashes.json", "clash_demo", "clashes.rs", CLASHES_TEST);
+}
+
+const AUTH_TEST: &str = r##"
+use vault_demo::{Client, View};
+
+#[tokio::test]
+async fn credentials_go_in_their_declared_places() {
+    let (url, server) = serve_once(r#"{"id":"a1","note":null,"kind":"item","score":1.5}"#).await;
+    let client = Client::new(url)
+        .with_credential("apiKey", "key-123")
+        .with_credential("bearer", "tok-456");
+    let item = client.get_item("a1".into(), Some(View::Full)).await.unwrap();
+    assert_eq!(item.id, "a1");
+    let (head, _) = server.await.unwrap();
+    assert!(head.starts_with("GET /items/a1?view=full "), "{head}");
+    assert_eq!(header(&head, "x-api-key"), "key-123");
+    assert_eq!(header(&head, "authorization"), "Bearer tok-456");
+}
+
+#[tokio::test]
+async fn env_credentials_are_read_by_name() {
+    // SAFETY: this test is the only one in the binary that touches the env.
+    unsafe { std::env::set_var("VAULT_ITEMS_API_KEY", "from-env") };
+    let (url, server) = serve_once(r#"{"id":"a1"}"#).await;
+    Client::new(url).with_env_credentials().get_item("a1".into(), None).await.unwrap();
+    let (head, _) = server.await.unwrap();
+    assert_eq!(header(&head, "x-api-key"), "from-env");
+}
+
+#[tokio::test]
+async fn path_values_cannot_leave_their_segment() {
+    let (url, server) = serve_once(r#"{"id":"x"}"#).await;
+    Client::new(url).get_item("../../admin?x=1#y".into(), None).await.unwrap();
+    let (head, _) = server.await.unwrap();
+    assert!(head.starts_with("GET /items/..%2F..%2Fadmin%3Fx%3D1%23y "), "{head}");
+    let err = Client::new("http://127.0.0.1:9").get_item("..".into(), None).await.unwrap_err();
+    assert!(err.to_string().contains("invalid path parameter"), "{err}");
+}
+
+#[tokio::test]
+async fn no_content_delete_succeeds() {
+    let (url, server) = serve_status("204 No Content", "").await;
+    Client::new(url).delete_item("a1".into()).await.unwrap();
+    let (head, _) = server.await.unwrap();
+    assert!(head.starts_with("DELETE /items/a1 "), "{head}");
+}
+
+#[tokio::test]
+async fn error_responses_keep_their_body() {
+    let (url, server) = serve_status("404 Not Found", r#"{"error":"no item a9"}"#).await;
+    let err = Client::new(url).get_item("a9".into(), None).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("404") && text.contains("no item a9"), "{text}");
+    server.await.unwrap();
+}
+"##;
+
+#[test]
+fn openapi_31_auth_paths_and_empty_replies_work_end_to_end() {
+    generate_and_test("auth31.yaml", "vault_demo", "auth.rs", AUTH_TEST);
+}
+
+#[test]
+fn openapi_31_auth_is_wired_into_the_cli_and_mcp_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    generate_from_path(
+        &fixture("auth31.yaml"),
+        None,
+        tmp.path(),
+        Some("vault_demo"),
+    )
+    .unwrap();
+    let mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp["env"],
+        serde_json::json!([
+            "OXIDE_BASE_URL",
+            "VAULT_ITEMS_API_KEY",
+            "VAULT_ITEMS_BEARER"
+        ])
+    );
+    let main = std::fs::read_to_string(tmp.path().join("src/main.rs")).unwrap();
+    assert!(
+        main.contains("let client = client.with_env_credentials();"),
+        "{main}"
+    );
+    assert!(main.contains("fn oxide_json_arg"), "{main}");
+    let lib = std::fs::read_to_string(tmp.path().join("src/lib.rs")).unwrap();
+    // 3.1 `type: [string, "null"]` became an optional field.
+    assert!(lib.contains("pub note: Option<String>"), "{lib}");
 }

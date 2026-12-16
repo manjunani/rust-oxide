@@ -11,6 +11,7 @@ members = [
     "crates/oxide-graph",
     "crates/oxide-mesh",
     "crates/oxide-wasm",
+    "crates/oxide-toolset",
 ]
 
 [workspace.package]

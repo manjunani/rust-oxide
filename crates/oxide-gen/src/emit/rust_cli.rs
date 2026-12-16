@@ -56,6 +56,11 @@ pub fn render(spec: &ApiSpec) -> String {
     writeln!(out, "        Some(url) => Client::new(url),").unwrap();
     writeln!(out, "        None => Client::default_endpoint(),").unwrap();
     writeln!(out, "    }};").unwrap();
+    if matches!(spec.kind, ApiKind::OpenApi) && !spec.auth.is_empty() {
+        // Credentials come from the environment, never from argv, so they
+        // stay out of process listings and MCP tool arguments.
+        writeln!(out, "    let client = client.with_env_credentials();").unwrap();
+    }
     writeln!(out).unwrap();
     writeln!(out, "    match cli.command {{").unwrap();
     for (op, variant) in spec.operations.iter().zip(command_variants(spec)) {
@@ -72,6 +77,16 @@ pub fn render(spec: &ApiSpec) -> String {
     if reads_files {
         writeln!(out).unwrap();
         out.push_str(READ_FILES_HELPER);
+    }
+    let decodes_json = spec.operations.iter().any(|op| {
+        op.params
+            .iter()
+            .any(|p| p.location != ParamLocation::Body && !is_simple(&p.rust_type))
+            || op.params.iter().any(|p| p.location == ParamLocation::Body)
+    });
+    if decodes_json {
+        writeln!(out).unwrap();
+        out.push_str(JSON_ARG_HELPER);
     }
 
     let _ = spec.kind; // referenced indirectly through ApiSpec; keep import in scope
@@ -217,7 +232,7 @@ fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
         if p.required {
             writeln!(
                 out,
-                "            let {n}: {ty} = serde_json::from_str(&{n})?;",
+                "            let {n}: {ty} = oxide_json_arg(&{n})?;",
                 n = p.name,
                 ty = p.rust_type
             )
@@ -225,7 +240,7 @@ fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
         } else {
             writeln!(
                 out,
-                "            let {n}: Option<{ty}> = match {n}.as_deref() {{ Some(s) => Some(serde_json::from_str(s)?), None => None }};",
+                "            let {n}: Option<{ty}> = match {n}.as_deref() {{ Some(s) => Some(oxide_json_arg(s)?), None => None }};",
                 n = p.name,
                 ty = p.rust_type
             )
@@ -298,6 +313,20 @@ fn render_match_arm(out: &mut String, op: &Operation, variant: &str) {
 /// CLI is often run by an MCP server for a model, and a prompt-injected model
 /// must not be able to upload `~/.ssh/id_rsa`. `OXIDE_FILE_ARGS_DIR`, when
 /// set, limits reads to files inside that folder (symlinks resolved).
+/// Decode a flag value for a parameter that is not a plain string, number or
+/// boolean. Tries JSON first; when that fails, the raw text is used as a
+/// JSON string, so enum and string-alias values can be passed plainly
+/// (`--status=available` as well as `--status='"available"'`).
+const JSON_ARG_HELPER: &str = r#"#[allow(dead_code)]
+fn oxide_json_arg<T: serde::de::DeserializeOwned>(raw: &str) -> anyhow::Result<T> {
+    match serde_json::from_str(raw) {
+        Ok(v) => Ok(v),
+        Err(json_err) => serde_json::from_value(serde_json::Value::String(raw.to_string()))
+            .map_err(|_| anyhow::anyhow!("invalid value {raw:?}: {json_err}")),
+    }
+}
+"#;
+
 const READ_FILES_HELPER: &str = r#"/// Replace `"@path"` in the file fields of a multipart body with the bytes of
 /// that file. Off unless `OXIDE_ALLOW_FILE_ARGS=1`; see `oxide_read_file_arg`.
 fn oxide_read_files(mut body: serde_json::Value, fields: &[&str]) -> anyhow::Result<serde_json::Value> {

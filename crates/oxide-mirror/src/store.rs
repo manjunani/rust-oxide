@@ -6,7 +6,7 @@ use std::pin::Pin;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Row, SqlitePool, TypeInfo};
+use sqlx::{Column, Row, SqlitePool, TypeInfo, ValueRef};
 
 use crate::conflict::{ConflictResolution, ConflictStrategy};
 use crate::error::{MirrorError, Result};
@@ -79,7 +79,14 @@ impl MirrorStore {
         let options = SqliteConnectOptions::new()
             .in_memory(true)
             .create_if_missing(true);
-        let pool = pool_options(1).connect_with(options).await?;
+        // In-memory SQLite dies with its connection: keep exactly one alive
+        // forever (sqlx would otherwise reap it after idle_timeout/max_lifetime).
+        let pool = pool_options(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(options)
+            .await?;
         let (tx, _) = tokio::sync::broadcast::channel(1024);
         let store = Self { pool, tx };
         store.migrate().await?;
@@ -761,24 +768,43 @@ fn probe_blob(row: &SqliteRow, i: usize) -> Value {
 }
 
 fn probe_any(row: &SqliteRow, i: usize) -> Value {
-    // SQLite reports `type_info` as `NULL` for computed columns (e.g.
-    // `COUNT(*)`). The strict `try_get` would refuse to coerce, so we use
-    // `try_get_unchecked` here and let the actual value drive decoding.
-    if let Ok(Some(v)) = row.try_get_unchecked::<Option<i64>, _>(i) {
-        return Value::from(v);
+    // SQLite reports the declared type as `NULL` for computed columns (e.g.
+    // `COUNT(*)`, `json_extract(..)`, literals). Decode by the value's actual
+    // storage class for this row instead of coercing: `try_get_unchecked`
+    // would happily turn `'Rex'` into `0` or `2.5` into `2`.
+    let storage = match row.try_get_raw(i) {
+        Ok(raw) if raw.is_null() => return Value::Null,
+        Ok(raw) => raw.type_info().name().to_string(),
+        Err(_) => return Value::Null,
+    };
+    match storage.as_str() {
+        "INTEGER" | "BOOLEAN" => row
+            .try_get_unchecked::<Option<i64>, _>(i)
+            .ok()
+            .flatten()
+            .map(Value::from)
+            .unwrap_or(Value::Null),
+        "REAL" => row
+            .try_get_unchecked::<Option<f64>, _>(i)
+            .ok()
+            .flatten()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        "BLOB" => row
+            .try_get_unchecked::<Option<Vec<u8>>, _>(i)
+            .ok()
+            .flatten()
+            .map(|b| Value::String(bytes_to_hex(&b)))
+            .unwrap_or(Value::Null),
+        // TEXT, plus anything exotic: fall back to the textual form.
+        _ => row
+            .try_get_unchecked::<Option<String>, _>(i)
+            .ok()
+            .flatten()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
     }
-    if let Ok(Some(v)) = row.try_get_unchecked::<Option<f64>, _>(i) {
-        if let Some(n) = serde_json::Number::from_f64(v) {
-            return Value::Number(n);
-        }
-    }
-    if let Ok(Some(v)) = row.try_get_unchecked::<Option<String>, _>(i) {
-        return Value::String(v);
-    }
-    if let Ok(Some(v)) = row.try_get_unchecked::<Option<Vec<u8>>, _>(i) {
-        return Value::String(bytes_to_hex(&v));
-    }
-    Value::Null
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -801,6 +827,19 @@ mod tests {
 
     fn upsert(resource: &str, id: &str, payload: serde_json::Value, source: &str) -> Delta {
         Delta::upsert(resource, id, payload, source)
+    }
+
+    #[tokio::test]
+    async fn in_memory_pool_never_reaps_its_only_connection() {
+        // An in-memory SQLite database lives only as long as its connection.
+        // sqlx defaults (min 0, idle_timeout 10 min, max_lifetime 30 min)
+        // would silently drop it, and with it every table and row.
+        let s = MirrorStore::in_memory().await.unwrap();
+        let opts = s.pool.options();
+        assert_eq!(opts.get_max_connections(), 1);
+        assert_eq!(opts.get_min_connections(), 1);
+        assert_eq!(opts.get_idle_timeout(), None);
+        assert_eq!(opts.get_max_lifetime(), None);
     }
 
     #[tokio::test]
@@ -973,6 +1012,37 @@ mod tests {
             .query("PRAGMA index_list('mirror_records')")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_computed_columns_keep_their_runtime_type() {
+        let store = MirrorStore::in_memory().await.unwrap();
+        store
+            .apply_delta(
+                &upsert("pets", "1", json!({"name": "Rex", "age": 3}), "a"),
+                &LastWriteWins,
+            )
+            .await
+            .unwrap();
+        let rows = store
+            .query(
+                "SELECT json_extract(payload, '$.name') AS name, \
+                        json_extract(payload, '$.age') AS age, \
+                        'abc' AS s, 2.5 AS f, NULL AS n, x'beef' AS b, \
+                        MAX(record_id) AS max_id, COUNT(*) AS c \
+                 FROM mirror_records",
+            )
+            .await
+            .unwrap();
+        let row = &rows[0];
+        assert_eq!(row["name"], json!("Rex"));
+        assert_eq!(row["age"], json!(3));
+        assert_eq!(row["s"], json!("abc"));
+        assert_eq!(row["f"], json!(2.5));
+        assert_eq!(row["n"], Value::Null);
+        assert_eq!(row["b"], json!("beef"));
+        assert_eq!(row["max_id"], json!("1"));
+        assert_eq!(row["c"], json!(1));
     }
 
     #[tokio::test]
