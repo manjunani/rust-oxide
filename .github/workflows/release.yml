@@ -21,10 +21,25 @@ jobs:
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
           components: rustfmt, clippy
+      # A tag must name the version every published crate carries, and must
+      # point at a commit that is on main.
+      - name: Check the tag matches the crate versions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: scripts/check-release-version.sh "${TAG}"
+      - name: Check the tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::the tagged commit ${GITHUB_SHA} is not on main"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
@@ -168,7 +183,8 @@ jobs:
   crates-io:
     name: cargo publish
     runs-on: ubuntu-latest
-    needs: [build-binaries]
+    # Publishing cannot be undone, so it waits for every other job.
+    needs: [verify, build-binaries, build-wasm, github-release]
     if: ${{ vars.SKIP_CRATES_IO != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
