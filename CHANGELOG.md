@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — browser selector matching (2026-12-16)
+
+- `oxide-browser-sh`: role/text selectors prefer an exact (case- and whitespace-insensitive) accessible name, use a substring only when it names one element, and return the new `BrowserError::AmbiguousSelector` instead of the first of several matches. CSS hints are escaped and unique (structural `:nth-of-type` path as a fallback), so "Delete" no longer clicks a plain "Save" button. `DefaultHealing` matches whole id/class words of the same kind and tag (`.btn` no longer heals to `#submit-btn`), and `BrowserSession` runs `verify_healed_selector` on every healed selector.
+
 ### Changed — project name (2026-12-15)
 
 - The project is now called Ferroagent (was Rust Oxide) in docs, crate descriptions and authors. Crate names (`oxide-*`) and the repository URL are unchanged.

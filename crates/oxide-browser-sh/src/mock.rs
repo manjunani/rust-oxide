@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use scraper::Html;
 
-use crate::accessibility::{AxNode, AxQuery};
+use crate::accessibility::{resolve_semantic_css, AxNode};
 use crate::action::{ScrollDirection, Selector};
 use crate::backend::BrowserBackend;
 use crate::error::{BrowserError, Result};
@@ -117,12 +117,7 @@ impl MockBackend {
         if self.consume_one_shot(selector) {
             return Err(BrowserError::NotFound(selector.clone()));
         }
-        let html = self.current_html()?;
-        if locate(&html, selector) {
-            Ok(())
-        } else {
-            Err(BrowserError::NotFound(selector.clone()))
-        }
+        locate(&self.current_html()?, selector)
     }
 }
 
@@ -208,18 +203,23 @@ impl BrowserBackend for MockBackend {
     }
 }
 
-fn locate(html: &str, selector: &Selector) -> bool {
-    match selector {
+/// Is `selector` on the page? Role and text selectors resolve the way the
+/// Chromium backend resolves them: to one element, or an ambiguity error.
+fn locate(html: &str, selector: &Selector) -> Result<()> {
+    let found = match selector {
         Selector::Css(css) => match scraper::Selector::parse(css) {
             Ok(sel) => Html::parse_document(html).select(&sel).next().is_some(),
             Err(_) => false,
         },
         Selector::XPath(_) => false,
         Selector::Role { .. } | Selector::Text(_) => {
-            let tree = AxNode::from_html(html);
-            let query = AxQuery::from_selector(selector).expect("semantic selector");
-            query.find_in(&tree).is_some()
+            return resolve_semantic_css(selector, html).map(|_| ())
         }
+    };
+    if found {
+        Ok(())
+    } else {
+        Err(BrowserError::NotFound(selector.clone()))
     }
 }
 
