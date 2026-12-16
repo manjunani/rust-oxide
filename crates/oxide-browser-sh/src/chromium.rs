@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::accessibility::{AxNode, AxQuery};
+use crate::accessibility::{resolve_semantic_css, AxNode};
 use crate::action::{ScrollDirection, Selector};
 use crate::backend::BrowserBackend;
 use crate::error::{BrowserError, Result};
@@ -209,7 +209,9 @@ impl ChromiumBackend {
 
     /// Translate a [`Selector`] into a CSS string the chromiumoxide API will
     /// accept. Role / text selectors are resolved by snapshotting the page's
-    /// HTML and walking the synthesized accessibility tree for a `css_hint`.
+    /// HTML and walking the synthesized accessibility tree for the `css_hint`
+    /// of the one node they name; several equally good matches are an
+    /// [`BrowserError::AmbiguousSelector`] error, never "the first".
     /// XPath selectors are resolved live in the page via `document.evaluate`
     /// — the script returns a unique CSS path to the first matching element.
     async fn resolve_to_css(&self, selector: &Selector) -> Result<String> {
@@ -217,15 +219,7 @@ impl ChromiumBackend {
             Selector::Css(s) => Ok(s.clone()),
             Selector::XPath(xpath) => self.xpath_to_css(xpath).await,
             Selector::Role { .. } | Selector::Text(_) => {
-                let html = self.html().await?;
-                let tree = AxNode::from_html(&html);
-                let query = AxQuery::from_selector(selector).expect("semantic selector");
-                let node = query
-                    .find_in(&tree)
-                    .ok_or_else(|| BrowserError::NotFound(selector.clone()))?;
-                node.css_hint
-                    .clone()
-                    .ok_or_else(|| BrowserError::NotFound(selector.clone()))
+                resolve_semantic_css(selector, &self.html().await?)
             }
         }
     }
@@ -492,12 +486,7 @@ impl ChromiumFrame {
             Selector::Css(s) => Ok(s.clone()),
             Selector::XPath(_) => Err(BrowserError::Unsupported("xpath inside a sub-frame")),
             Selector::Role { .. } | Selector::Text(_) => {
-                let tree = AxNode::from_html(&self.html().await?);
-                let query = AxQuery::from_selector(selector).expect("semantic selector");
-                query
-                    .find_in(&tree)
-                    .and_then(|node| node.css_hint.clone())
-                    .ok_or_else(|| BrowserError::NotFound(selector.clone()))
+                resolve_semantic_css(selector, &self.html().await?)
             }
         }
     }
