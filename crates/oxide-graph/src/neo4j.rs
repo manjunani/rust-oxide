@@ -102,8 +102,13 @@ impl GraphStore for Neo4jGraph {
         let props_json = serde_json::to_string(&edge.properties).map_err(jerr!("edge_props"))?;
         let rows = exec_collect!(
             self.graph,
+            // An edge with the same id is replaced, endpoints included; it
+            // is kept if either new endpoint is missing.
             query(
                 "MATCH (a:OxideNode {node_id: $from}), (b:OxideNode {node_id: $to}) \
+                 OPTIONAL MATCH ()-[old:OXIDE_EDGE {edge_id: $eid}]->() \
+                 WITH a, b, collect(old) AS olds \
+                 FOREACH (o IN olds | DELETE o) \
                  CREATE (a)-[r:OXIDE_EDGE { \
                    edge_id: $eid, edge_label: $label, \
                    from_id: $from, to_id: $to, edge_props: $props \
@@ -122,6 +127,24 @@ impl GraphStore for Neo4jGraph {
             .ok_or_else(|| GraphError::UnknownNode(edge.from.clone()))?;
         let eid: String = row.get("eid").map_err(gerr!("eid"))?;
         Ok(eid)
+    }
+
+    async fn remove_edge(&self, id: &EdgeId) -> Result<bool> {
+        let rows = exec_collect!(
+            self.graph,
+            query(
+                "OPTIONAL MATCH ()-[r:OXIDE_EDGE {edge_id: $eid}]->() \
+                 WITH collect(r) AS rs \
+                 FOREACH (x IN rs | DELETE x) \
+                 RETURN size(rs) AS n",
+            )
+            .param("eid", id.clone())
+        );
+        let removed: i64 = match rows.into_iter().next() {
+            Some(row) => row.get("n").map_err(gerr!("n"))?,
+            None => 0,
+        };
+        Ok(removed > 0)
     }
 
     async fn get_node(&self, id: &NodeId) -> Result<Option<Node>> {

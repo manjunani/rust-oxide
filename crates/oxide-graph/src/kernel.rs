@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 
 use crate::graph::{Edge, GraphStore, InMemoryGraph, Node, NodeId};
-use crate::ingest::{ingest_record, RecordRef};
+use crate::ingest::{ingest_record_with, IngestOptions, RecordRef};
 use crate::query::{traverse, EdgeQuery, NodeQuery};
 
 /// Default module id.
@@ -122,6 +122,10 @@ struct IngestPayload {
     record_id: String,
     source: String,
     payload: serde_json::Value,
+    /// Resources that string fields may reference; see
+    /// [`IngestOptions::resources`].
+    #[serde(default)]
+    resources: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -178,13 +182,20 @@ async fn dispatch(
     match method {
         "ingest" => {
             let p: IngestPayload = serde_json::from_value(payload)?;
-            let id = ingest_record(
+            let resources: Option<Vec<&str>> = p
+                .resources
+                .as_ref()
+                .map(|r| r.iter().map(String::as_str).collect());
+            let id = ingest_record_with(
                 store.as_ref(),
                 RecordRef {
                     resource: &p.resource,
                     record_id: &p.record_id,
                     payload: &p.payload,
                     source: &p.source,
+                },
+                &IngestOptions {
+                    resources: resources.as_deref(),
                 },
             )
             .await

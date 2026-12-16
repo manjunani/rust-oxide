@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — `oxide-graph` re-ingest duplicates and false references (2026-12-16)
+
+- `ingest_record` gives each reference edge a deterministic id (`ingest_edge_id(from, label, to)`), so re-ingesting a record is idempotent, and it removes the edges an earlier ingest of that record made that it no longer has (changed or dropped foreign keys). A string is a reference only in the form `<resource>:<id>` with a known resource: one listed in the new `ingest_record_with` / `IngestOptions::resources` (also the `resources` field of the bus `ingest` method), or, by default, only when it names a non-placeholder node already in the graph. `"Error: timeout"`, `"12:34"` and `"mailto:x"` now stay properties, and every field, references included, is kept in the node's properties. `add_edge` with an existing id now replaces the edge in every index (in-memory, SQLite and Neo4j stores); new `GraphStore::remove_edge`. Graphs ingested by earlier versions keep their old random-id edges until rebuilt.
+
 ### Fixed — browser selector matching (2026-12-16)
 
 - `oxide-browser-sh`: role/text selectors prefer an exact (case- and whitespace-insensitive) accessible name, use a substring only when it names one element, and return the new `BrowserError::AmbiguousSelector` instead of the first of several matches. CSS hints are escaped and unique (structural `:nth-of-type` path as a fallback), so "Delete" no longer clicks a plain "Save" button. `DefaultHealing` matches whole id/class words of the same kind and tag (`.btn` no longer heals to `#submit-btn`), and `BrowserSession` runs `verify_healed_selector` on every healed selector.

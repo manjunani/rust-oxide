@@ -32,7 +32,7 @@ pub mod query;
 
 pub use error::{GraphError, Result};
 pub use graph::{Edge, EdgeId, GraphStore, InMemoryGraph, Node, NodeId};
-pub use ingest::{ingest_record, RecordRef};
+pub use ingest::{ingest_edge_id, ingest_record, ingest_record_with, IngestOptions, RecordRef};
 pub use kernel::GraphModule;
 #[cfg(feature = "neo4j")]
 pub use neo4j::Neo4jGraph;
