@@ -33,9 +33,30 @@ pub enum MeshError {
     #[error("peer id `{0}` does not match the client certificate")]
     PeerIdMismatch(String),
 
-    /// A connection did not finish its handshake, or stayed silent, for
-    /// longer than allowed; the connection is dropped. Holds the phase
-    /// (`"handshake"` or `"idle"`).
+    /// A peer published a message whose `from` is not its own peer id. The
+    /// message is not delivered.
+    #[error("peer `{peer}` may not send as `{claimed}`")]
+    SenderMismatch {
+        /// The id the message claimed as its sender.
+        claimed: String,
+        /// The id of the peer that published it.
+        peer: String,
+    },
+
+    /// A message could not be queued for a peer: its channel is full (the
+    /// peer is not keeping up) or closed (the peer is gone). The message was
+    /// not delivered to that peer.
+    #[error("could not deliver to peer `{peer}`: channel {reason}")]
+    Undeliverable {
+        /// The peer that did not get the message.
+        peer: String,
+        /// Why it was not queued.
+        reason: DeliveryFailure,
+    },
+
+    /// A connection did not finish its handshake, stayed silent, or did not
+    /// take an outbound line, for longer than allowed; the connection is
+    /// dropped. Holds the phase (`"handshake"`, `"idle"` or `"write"`).
     #[error("connection timed out during {0}")]
     Timeout(&'static str),
 
@@ -46,6 +67,25 @@ pub enum MeshError {
     /// Catch-all.
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+/// Why a message could not be queued for a peer (see
+/// [`MeshError::Undeliverable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryFailure {
+    /// The peer's channel is at capacity.
+    Full,
+    /// The peer's receiver has been dropped.
+    Closed,
+}
+
+impl std::fmt::Display for DeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DeliveryFailure::Full => "full",
+            DeliveryFailure::Closed => "closed",
+        })
+    }
 }
 
 /// Convenience alias.

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `oxide-browser-sh`: role/text selectors prefer an exact (case- and whitespace-insensitive) accessible name, use a substring only when it names one element, and return the new `BrowserError::AmbiguousSelector` instead of the first of several matches. CSS hints are escaped and unique (structural `:nth-of-type` path as a fallback), so "Delete" no longer clicks a plain "Save" button. `DefaultHealing` matches whole id/class words of the same kind and tag (`.btn` no longer heals to `#submit-btn`), and `BrowserSession` runs `verify_healed_selector` on every healed selector.
 
+### Fixed — mesh delivery to remote peers (2026-12-16)
+
+- `oxide-mesh`: remote TCP/TLS peers now receive the messages routed to them (written back as JSON lines; `TcpClient::recv` reads them) instead of having them dropped once their channel filled. `MeshHandle::publish` rejects a `from` other than the handle's id (`MeshError::SenderMismatch`) and reports a full or closed recipient for `Direct` (and for a `Task` nobody could take) as `MeshError::Undeliverable`; other fan-out stays best effort and is counted in `LocalMesh::dropped_messages`. A closing connection no longer evicts a newer connection that reused its id (`MeshHandle::leave`).
+
 ### Added — `oxide-toolset` (2026-12-15)
 
 - New crate and binary: serves a tool registry as three MCP tools, `search_tools` (BM25 over names, descriptions and parameters, with API word aliases such as repository → repo), `describe_tool` and `call_tool` (keeps chosen `fields`, drops nulls, caps the reply at `max_chars`). On the GitHub REST spec (1,295 tools) the `tools/list` reply drops from 188,864 to 312 tokens (o200k); see `docs/toolset-benchmarks.md`.
