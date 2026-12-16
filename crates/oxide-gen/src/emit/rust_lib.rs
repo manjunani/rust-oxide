@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use crate::emit::safe::{self, doc_lines, md_code, plain_ident, rust_format_literal, rust_str};
 use crate::ir::{
-    ApiKind, ApiSpec, BodyEncoding, EnumVariant, Field, HttpMethod, Operation, Param,
+    ApiKind, ApiSpec, AuthKind, BodyEncoding, EnumVariant, Field, HttpMethod, Operation, Param,
     ParamLocation, ProtoBundle, Protocol, StreamingMode, TypeDef,
 };
 
@@ -207,10 +207,23 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
     )
     .unwrap();
     writeln!(out, "#[derive(Debug, Clone)]").unwrap();
+    let has_auth = is_http && !spec.auth.is_empty();
     writeln!(out, "pub struct Client {{").unwrap();
     writeln!(out, "    pub base_url: String,").unwrap();
     if is_http {
         writeln!(out, "    pub http: reqwest::Client,").unwrap();
+    }
+    if has_auth {
+        writeln!(
+            out,
+            "    /// Credentials by security scheme name; see [`Client::with_credential`]."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    pub credentials: std::collections::BTreeMap<String, String>,"
+        )
+        .unwrap();
     }
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
@@ -227,9 +240,15 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
     if is_http {
         writeln!(out, "            http: reqwest::Client::new(),").unwrap();
     }
+    if has_auth {
+        writeln!(out, "            credentials: Default::default(),").unwrap();
+    }
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out).unwrap();
+    if has_auth {
+        render_auth_methods(out, spec);
+    }
     writeln!(
         out,
         "    /// Build a client pointing at the default endpoint `{}`.",
@@ -257,6 +276,19 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
         writeln!(out).unwrap();
         out.push_str(PARAM_VALUES_HELPER);
     }
+    if is_http {
+        writeln!(out).unwrap();
+        out.push_str(RESPONSE_HELPER);
+    }
+    let needs_path_segment = spec.operations.iter().any(|op| {
+        op.protocol == Protocol::Rest
+            && !op.streaming.is_streaming()
+            && op.params.iter().any(|p| p.location == ParamLocation::Path)
+    });
+    if needs_path_segment {
+        writeln!(out).unwrap();
+        out.push_str(PATH_SEGMENT_HELPER);
+    }
     let body_encodings: Vec<&BodyEncoding> = spec
         .operations
         .iter()
@@ -281,6 +313,137 @@ fn render_client(out: &mut String, spec: &ApiSpec) {
 
     writeln!(out, "}}").unwrap();
 }
+
+/// `with_credential`, `with_env_credentials` and `oxide_auth` for a spec
+/// with security schemes.
+fn render_auth_methods(out: &mut String, spec: &ApiSpec) {
+    let names = spec
+        .auth
+        .iter()
+        .map(|a| format!("`{}`", md_code(&a.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        out,
+        "    /// Set the credential for security scheme `scheme` (one of {names}).",
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    /// For HTTP basic auth the value is `user:password`."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    pub fn with_credential(mut self, scheme: impl Into<String>, value: impl Into<String>) -> Self {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        self.credentials.insert(scheme.into(), value.into());"
+    )
+    .unwrap();
+    writeln!(out, "        self").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        "    /// Read each scheme's credential from its environment variable, when set:"
+    )
+    .unwrap();
+    for a in &spec.auth {
+        writeln!(out, "    /// `{}` for `{}`.", a.env_var, md_code(&a.name)).unwrap();
+    }
+    writeln!(out, "    pub fn with_env_credentials(mut self) -> Self {{").unwrap();
+    for a in &spec.auth {
+        writeln!(
+            out,
+            "        if let Some(v) = std::env::var({env}).ok().filter(|v| !v.is_empty()) {{ self.credentials.insert({name}.to_string(), v); }}",
+            env = rust_str(&a.env_var),
+            name = rust_str(&a.name),
+        )
+        .unwrap();
+    }
+    writeln!(out, "        self").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "    /// Attach every credential that is set to `req`.").unwrap();
+    writeln!(
+        out,
+        "    fn oxide_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {{"
+    )
+    .unwrap();
+    for a in &spec.auth {
+        let name = rust_str(&a.name);
+        let apply = match &a.kind {
+            AuthKind::Header { name } => format!("req = req.header({}, v.as_str());", rust_str(name)),
+            AuthKind::Query { name } => format!("req = req.query(&[({}, v.as_str())]);", rust_str(name)),
+            AuthKind::Cookie { name } => format!(
+                "req = req.header(reqwest::header::COOKIE, format!(\"{{}}={{}}\", {}, v));",
+                rust_str(name)
+            ),
+            AuthKind::Bearer => "req = req.bearer_auth(v);".to_string(),
+            AuthKind::Basic => "match v.split_once(':') { Some((u, p)) => { req = req.basic_auth(u, Some(p)); } None => { req = req.basic_auth(v, None::<&str>); } }".to_string(),
+        };
+        writeln!(
+            out,
+            "        if let Some(v) = self.credentials.get({name}) {{ {apply} }}"
+        )
+        .unwrap();
+    }
+    writeln!(out, "        req").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out).unwrap();
+}
+
+/// Helpers added to `impl Client` for HTTP specs: read a response, turning
+/// a non-2xx status into an error that keeps the response body, and an
+/// empty body (204 No Content) into `null`.
+const RESPONSE_HELPER: &str = r#"    /// Fail on a non-2xx status, with the status and up to 4 KiB of the
+    /// response body in the error. Returns the body bytes.
+    async fn oxide_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+        let status = response.status();
+        let bytes = response.bytes().await?.to_vec();
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&bytes);
+            let text: String = text.chars().take(4096).collect();
+            anyhow::bail!("HTTP {status}: {text}");
+        }
+        Ok(bytes)
+    }
+
+    /// Read a JSON response body. An empty body (204 No Content and the
+    /// like) reads as `null`, so `()` and `Option<T>` return types succeed.
+    async fn oxide_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> anyhow::Result<T> {
+        let bytes = Self::oxide_body(response).await?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(serde_json::from_value(serde_json::Value::Null)?);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+"#;
+
+/// Helper added to `impl Client` when an operation has path parameters:
+/// percent-encode one path segment and refuse values that would change the
+/// path (`""`, `.`, `..`).
+const PATH_SEGMENT_HELPER: &str = r#"    /// Percent-encode `raw` as one URL path segment. Everything except
+    /// `A-Z a-z 0-9 - . _ ~ ,` is encoded, so `/`, `?` and `#` cannot change
+    /// the request path or query. Empty, `.` and `..` values are refused.
+    fn oxide_path_segment(raw: &str) -> anyhow::Result<String> {
+        if raw.is_empty() || raw == "." || raw == ".." {
+            anyhow::bail!("invalid path parameter value {raw:?}");
+        }
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b',') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        Ok(out)
+    }
+"#;
 
 /// Helper added to `impl Client` when a query, header or path parameter is
 /// not a plain string, number or boolean (a list, an enum, an object).
@@ -501,7 +664,7 @@ fn render_streaming_body(out: &mut String, op: &Operation) {
     .unwrap();
 }
 
-fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
+fn render_rest_body(out: &mut String, spec: &ApiSpec, op: &Operation) {
     // Build URL with named-arg `format!`. Literal path text is escaped for
     // the template; only `{name}` segments that match a declared path
     // parameter become placeholders.
@@ -516,11 +679,15 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
             .find(|p| p.name == *param)
             .is_none_or(|p| is_display_type(&p.rust_type));
         if display {
-            write!(out, ", {arg} = {param}").unwrap();
+            write!(
+                out,
+                ", {arg} = Self::oxide_path_segment(&{param}.to_string())?"
+            )
+            .unwrap();
         } else {
             write!(
                 out,
-                ", {arg} = Self::oxide_param_values(&{param}).join(\",\")"
+                ", {arg} = Self::oxide_path_segment(&Self::oxide_param_values(&{param}).join(\",\"))?"
             )
             .unwrap();
         }
@@ -621,18 +788,22 @@ fn render_rest_body(out: &mut String, _spec: &ApiSpec, op: &Operation) {
         }
     }
 
-    writeln!(
-        out,
-        "        let response = req.send().await?.error_for_status()?;"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "        let parsed: {ret} = response.json().await?;",
-        ret = op.return_type
-    )
-    .unwrap();
-    writeln!(out, "        Ok(parsed)").unwrap();
+    if !spec.auth.is_empty() {
+        writeln!(out, "        req = self.oxide_auth(req);").unwrap();
+    }
+    writeln!(out, "        let response = req.send().await?;").unwrap();
+    if op.return_type == "()" {
+        writeln!(out, "        Self::oxide_body(response).await?;").unwrap();
+        writeln!(out, "        Ok(())").unwrap();
+    } else {
+        writeln!(
+            out,
+            "        let parsed: {ret} = Self::oxide_json(response).await?;",
+            ret = op.return_type
+        )
+        .unwrap();
+        writeln!(out, "        Ok(parsed)").unwrap();
+    }
 }
 
 fn render_graphql_body(out: &mut String, op: &Operation) {
@@ -719,18 +890,26 @@ fn render_graphql_body(out: &mut String, op: &Operation) {
     .unwrap();
     writeln!(
         out,
-        "        let response = self.http.post(&self.base_url).json(&body).send().await?.error_for_status()?;"
+        "        let req = self.http.post(&self.base_url).json(&body);"
     )
     .unwrap();
+    writeln!(out, "        let response = req.send().await?;").unwrap();
     writeln!(
         out,
-        "        let envelope: serde_json::Value = response.json().await?;"
+        "        let envelope: serde_json::Value = Self::oxide_json(response).await?;"
     )
     .unwrap();
     writeln!(
         out,
         "        let data = envelope.get(\"data\").and_then(|d| d.get({})).cloned().unwrap_or(serde_json::Value::Null);",
         rust_str(&op.original_id)
+    )
+    .unwrap();
+    // GraphQL reports failures in `errors` with HTTP 200. A field that came
+    // back null next to errors is a failure, not "not found".
+    writeln!(
+        out,
+        "        if data.is_null() {{ if let Some(errors) = envelope.get(\"errors\").filter(|e| e.as_array().is_some_and(|a| !a.is_empty())) {{ anyhow::bail!(\"GraphQL errors: {{errors}}\"); }} }}"
     )
     .unwrap();
     writeln!(

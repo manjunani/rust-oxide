@@ -1,8 +1,10 @@
 //! Emit `mcp.json` — an MCP server configuration that exposes each generated
 //! CLI subcommand as a callable tool.
 //!
-//! The output follows the shape expected by Claude Code's stdio MCP servers
-//! (`command`/`args` plus a `tools` array describing each available tool).
+//! The shape is Ferroagent's own manifest, read by `oxide-mcp-server`
+//! (`--tools-dir`, `ToolRegistry::load_dir`): the CLI `command`, the `env`
+//! variables it reads, and a `tools` array describing each tool. It is not
+//! a Claude Code configuration file.
 
 use serde_json::{json, Map, Value};
 
@@ -22,12 +24,20 @@ pub fn render(spec: &ApiSpec) -> Result<String> {
         .map(|(op, (_, subcommand))| tool_for(&bin, op, &subcommand))
         .collect();
 
+    // Environment variables the CLI reads. An MCP server that loads this
+    // manifest passes these (and only these) through to the tool process.
+    let mut env: Vec<Value> = vec![Value::String("OXIDE_BASE_URL".into())];
+    for a in &spec.auth {
+        env.push(Value::String(a.env_var.clone()));
+    }
+
     let cfg = json!({
         "name": spec.name.replace('_', "-"),
         "displayName": spec.display_name,
         "version": spec.version,
         "type": "stdio",
         "command": bin,
+        "env": env,
         "tools": tools,
     });
 

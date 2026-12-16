@@ -16,21 +16,35 @@
 //! points at the right one.
 
 use openapiv3::{
-    ArrayType, Components, IntegerFormat, MediaType, NumberFormat, ObjectType, OpenAPI,
-    Operation as OpenApiOp, Parameter, ParameterSchemaOrContent, PathItem, ReferenceOr, Schema,
-    SchemaKind, StatusCode, Type as SchemaType, VariantOrUnknownOrEmpty,
+    APIKeyLocation, ArrayType, Components, IntegerFormat, MediaType, NumberFormat, ObjectType,
+    OpenAPI, Operation as OpenApiOp, Parameter, ParameterSchemaOrContent, PathItem, ReferenceOr,
+    Schema, SchemaKind, SecurityScheme, StatusCode, Type as SchemaType, VariantOrUnknownOrEmpty,
 };
 
 use crate::error::Result;
 use crate::ir::{
-    ApiKind, ApiSpec, BodyEncoding, EnumVariant, Field, HttpMethod, Operation, Param,
-    ParamLocation, Protocol, StreamingMode, TypeDef,
+    ApiKind, ApiSpec, AuthKind, AuthScheme, BodyEncoding, EnumVariant, Field, HttpMethod,
+    Operation, Param, ParamLocation, Protocol, StreamingMode, TypeDef,
 };
 use crate::parsers::naming::{crate_name, pascal_ident, snake_ident};
 
 /// Parse an OpenAPI spec from a JSON or YAML string.
 pub fn parse(raw: &str) -> Result<ApiSpec> {
-    let api: OpenAPI = if looks_like_json(raw) {
+    let doc: serde_json::Value = if looks_like_json(raw) {
+        serde_json::from_str(raw)?
+    } else {
+        serde_yaml::from_str(raw)?
+    };
+    let api: OpenAPI = if is_openapi_31(&doc) {
+        // 3.1 goes through a JSON value to be rewritten; serde_json's map
+        // sorts keys, so paths and schemas are read in sorted order here.
+        let mut doc = doc;
+        downgrade_31(&mut doc);
+        serde_json::from_value(doc)?
+    } else if looks_like_json(raw) {
+        // Parse 3.0 straight from the text to keep the spec's own order
+        // of paths and schemas (it decides which clashing name gets a
+        // suffix).
         serde_json::from_str(raw)?
     } else {
         serde_yaml::from_str(raw)?
@@ -76,6 +90,8 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         }
     }
 
+    let auth = security_schemes(&api, &crate_name(&title));
+
     let mut operations = Vec::new();
     for (path, item_ref) in &api.paths.paths {
         let ReferenceOr::Item(item) = item_ref else {
@@ -95,7 +111,203 @@ pub fn parse(raw: &str) -> Result<ApiSpec> {
         operations,
         raw_spec: None,
         proto: None,
+        auth,
     })
+}
+
+/// Collect the spec's `securitySchemes` as [`AuthScheme`]s. Each gets the
+/// environment variable `<CRATE>_<SCHEME>` (upper case, `[A-Z0-9_]` only).
+/// Schemes that are only `$ref`s are skipped.
+fn security_schemes(api: &OpenAPI, crate_name: &str) -> Vec<AuthScheme> {
+    let Some(components) = api.components.as_ref() else {
+        return Vec::new();
+    };
+    let mut out: Vec<AuthScheme> = Vec::new();
+    for (key, scheme_ref) in &components.security_schemes {
+        let ReferenceOr::Item(scheme) = scheme_ref else {
+            continue;
+        };
+        let kind = match scheme {
+            SecurityScheme::APIKey { location, name, .. } => match location {
+                APIKeyLocation::Header => AuthKind::Header { name: name.clone() },
+                APIKeyLocation::Query => AuthKind::Query { name: name.clone() },
+                APIKeyLocation::Cookie => AuthKind::Cookie { name: name.clone() },
+            },
+            SecurityScheme::HTTP { scheme, .. } => {
+                if scheme.eq_ignore_ascii_case("basic") {
+                    AuthKind::Basic
+                } else {
+                    AuthKind::Bearer
+                }
+            }
+            SecurityScheme::OAuth2 { .. } | SecurityScheme::OpenIDConnect { .. } => {
+                AuthKind::Bearer
+            }
+        };
+        let mut env_var = env_var_name(&format!("{crate_name}_{key}"));
+        let base = env_var.clone();
+        let mut n = 2usize;
+        while out.iter().any(|a| a.env_var == env_var) {
+            env_var = format!("{base}_{n}");
+            n += 1;
+        }
+        out.push(AuthScheme {
+            name: key.clone(),
+            env_var,
+            kind,
+        });
+    }
+    out
+}
+
+/// `pet-store_apiKey` → `PET_STORE_API_KEY`: shouty snake case, with every
+/// character outside `[A-Z0-9_]` dropped, never starting with a digit.
+pub(crate) fn env_var_name(raw: &str) -> String {
+    use heck::ToShoutySnakeCase;
+    let mut out: String = raw
+        .to_shouty_snake_case()
+        .chars()
+        .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+        .collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert_str(0, "API_");
+    }
+    out
+}
+
+/// `true` when the document declares OpenAPI 3.1.x.
+fn is_openapi_31(doc: &serde_json::Value) -> bool {
+    doc.get("openapi")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v.starts_with("3.1"))
+}
+
+/// Rewrite an OpenAPI 3.1 document into the 3.0 shape the parser reads.
+///
+/// * `type: [T, "null"]` becomes `type: T` plus `nullable: true` (a list
+///   with several non-null types drops `type`, so the value is untyped).
+/// * `const: v` becomes `enum: [v]`.
+/// * numeric `exclusiveMinimum` / `exclusiveMaximum` become `minimum` /
+///   `maximum` with the 3.0 boolean flag.
+/// * schema `examples` lists, `$schema`, `jsonSchemaDialect`, `webhooks`,
+///   `pathItems`, `license.identifier` and security schemes of types 3.0
+///   does not know (`mutualTLS`) are dropped; a missing `paths` becomes `{}`.
+fn downgrade_31(doc: &mut serde_json::Value) {
+    use serde_json::Value;
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("openapi".into(), Value::String("3.0.3".into()));
+        obj.remove("jsonSchemaDialect");
+        obj.remove("webhooks");
+        obj.entry("paths")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(license) = obj
+            .get_mut("info")
+            .and_then(|i| i.get_mut("license"))
+            .and_then(|l| l.as_object_mut())
+        {
+            license.remove("identifier");
+        }
+        if let Some(components) = obj.get_mut("components").and_then(|c| c.as_object_mut()) {
+            components.remove("pathItems");
+            if let Some(schemes) = components
+                .get_mut("securitySchemes")
+                .and_then(|s| s.as_object_mut())
+            {
+                schemes.retain(|_, v| {
+                    matches!(
+                        v.get("type").and_then(|t| t.as_str()),
+                        Some("apiKey" | "http" | "oauth2" | "openIdConnect") | None
+                    )
+                });
+            }
+        }
+    }
+    downgrade_schema_keywords(doc);
+}
+
+/// Keys whose value is a map from user-chosen names to objects (property
+/// names, schema names, paths, …). The map itself is not a schema, so the
+/// keyword rewrites must not run on it: a property called `const` or `type`
+/// stays as it is.
+const NAME_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "schemas",
+    "paths",
+    "responses",
+    "securitySchemes",
+    "headers",
+    "content",
+    "examples",
+    "links",
+    "callbacks",
+    "requestBodies",
+    "variables",
+    "mapping",
+    "encoding",
+    "scopes",
+];
+
+fn downgrade_schema_keywords(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            map.remove("$schema");
+            if let Some(Value::Array(types)) = map.get("type").cloned() {
+                let non_null: Vec<&Value> = types
+                    .iter()
+                    .filter(|t| t.as_str() != Some("null"))
+                    .collect();
+                if non_null.len() < types.len() {
+                    map.insert("nullable".into(), Value::Bool(true));
+                }
+                match non_null.as_slice() {
+                    [one] => {
+                        map.insert("type".into(), (*one).clone());
+                    }
+                    _ => {
+                        map.remove("type");
+                    }
+                }
+            }
+            if !map.get("const").is_some_and(Value::is_object) {
+                if let Some(c) = map.remove("const") {
+                    map.insert("enum".into(), Value::Array(vec![c]));
+                }
+            }
+            for (exclusive, bound) in [
+                ("exclusiveMinimum", "minimum"),
+                ("exclusiveMaximum", "maximum"),
+            ] {
+                if let Some(Value::Number(n)) = map.get(exclusive).cloned() {
+                    map.insert(bound.into(), Value::Number(n));
+                    map.insert(exclusive.into(), Value::Bool(true));
+                }
+            }
+            if matches!(map.get("examples"), Some(Value::Array(_))) {
+                map.remove("examples");
+            }
+            for (key, v) in map.iter_mut() {
+                if NAME_MAPS.contains(&key.as_str()) {
+                    if let Value::Object(named) = v {
+                        for child in named.values_mut() {
+                            downgrade_schema_keywords(child);
+                        }
+                        continue;
+                    }
+                }
+                downgrade_schema_keywords(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                downgrade_schema_keywords(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn looks_like_json(raw: &str) -> bool {

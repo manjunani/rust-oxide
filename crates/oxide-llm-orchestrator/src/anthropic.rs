@@ -586,18 +586,18 @@ impl TokenCounts {
 /// event. Works on bytes so a character split across two network chunks
 /// survives.
 #[derive(Debug, Default)]
-struct SseDecoder {
+pub(crate) struct SseDecoder {
     buffer: Vec<u8>,
 }
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.buffer.extend_from_slice(bytes);
     }
 
     /// The `data` of the next complete event, if one is buffered. Events
     /// without data (comments, bare `event:` lines) are skipped.
-    fn next_data(&mut self) -> Option<String> {
+    pub(crate) fn next_data(&mut self) -> Option<String> {
         loop {
             let (end, separator) = [&b"\n\n"[..], &b"\r\n\r\n"[..]]
                 .iter()
