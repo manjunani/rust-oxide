@@ -51,7 +51,7 @@ pub mod mock;
 pub mod netguard;
 pub mod session;
 
-pub use accessibility::{AxNode, AxQuery};
+pub use accessibility::{AxNode, AxQuery, AxResolveError};
 pub use action::{ScrollDirection, Selector};
 pub use backend::BrowserBackend;
 pub use error::{BrowserError, Result};

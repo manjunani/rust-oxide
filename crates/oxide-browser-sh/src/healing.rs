@@ -10,9 +10,10 @@
 //! Two strategies ship today:
 //!
 //! * [`DefaultHealing`] — pure-Rust. Inspects the AX tree synthesized from
-//!   the page's HTML, pulls candidate nodes that share role / text with the
-//!   failing selector, and rewrites the selector against the best match's
-//!   `css_hint`.
+//!   the page's HTML, looks for the one element that shares tag and whole
+//!   id / class words, or role and name, with the failing selector, and
+//!   rewrites the selector for it. It gives up rather than guess between
+//!   several.
 //! * [`LlmStubHealing`] — a placeholder for the eventual
 //!   `oxide-llm-orchestrator` integration. Captures the failure context and
 //!   logs it for the future LLM client; in the meantime it delegates to
@@ -22,7 +23,7 @@ use async_trait::async_trait;
 use scraper::Html;
 use serde::{Deserialize, Serialize};
 
-use crate::accessibility::{synthesize_for_element, AxNode, AxQuery};
+use crate::accessibility::{synthesize_for_element, AxNode, AxQuery, AxResolveError};
 use crate::action::Selector;
 
 /// What the healing strategy wants the session to do next.
@@ -104,10 +105,9 @@ impl DefaultHealing {
 #[async_trait]
 impl HealingStrategy for DefaultHealing {
     async fn heal(&self, ctx: &HealingContext) -> HealingDecision {
-        let tree = AxNode::from_html(&ctx.html);
         if let Some(retry) = upgrade_via_scraper(&ctx.selector, &ctx.html)
-            .or_else(|| upgrade_to_semantic(&ctx.selector, &tree))
-            .or_else(|| rewrite_css_hint(&ctx.selector, &tree))
+            .or_else(|| upgrade_to_semantic(&ctx.selector, &ctx.html))
+            .or_else(|| rewrite_css_hint(&ctx.selector, &AxNode::from_html(&ctx.html)))
         {
             HealingDecision::Retry(retry)
         } else {
@@ -147,37 +147,131 @@ fn upgrade_via_scraper(failed: &Selector, html: &str) -> Option<Selector> {
     })
 }
 
-/// If the failed selector is a brittle CSS selector that we have an AX
-/// fallback for, return the semantic equivalent.
-fn upgrade_to_semantic(failed: &Selector, tree: &AxNode) -> Option<Selector> {
+/// The last compound of a simple CSS selector (`form > button#go.primary`
+/// gives tag `button`, id `go`, class `primary`).
+#[derive(Debug, Default)]
+struct CompoundTarget {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+impl CompoundTarget {
+    /// Parse the last compound of `css`. `None` for selectors this heuristic
+    /// does not understand (attributes, pseudo-classes, lists, escapes) and
+    /// for a bare tag, which names no particular element.
+    fn parse(css: &str) -> Option<Self> {
+        if css
+            .chars()
+            .any(|c| matches!(c, '[' | ']' | ':' | '(' | ')' | ',' | '*' | '|' | '\\'))
+        {
+            return None;
+        }
+        let last = css
+            .split(|c: char| c.is_whitespace() || matches!(c, '>' | '+' | '~'))
+            .rfind(|part| !part.is_empty())?;
+        let mut target = CompoundTarget::default();
+        let mut rest = last;
+        let ident_len = |s: &str| s.find(['.', '#']).unwrap_or(s.len());
+        let tag_len = ident_len(rest);
+        if tag_len > 0 {
+            target.tag = Some(rest[..tag_len].to_string());
+            rest = &rest[tag_len..];
+        }
+        while let Some(kind) = rest.chars().next() {
+            rest = &rest[1..];
+            let len = ident_len(rest);
+            if len == 0 {
+                return None;
+            }
+            let value = rest[..len].to_string();
+            rest = &rest[len..];
+            match kind {
+                '#' if target.id.is_none() => target.id = Some(value),
+                '.' => target.classes.push(value),
+                _ => return None,
+            }
+        }
+        if target.id.is_none() && target.classes.is_empty() {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Does `el` fit: same tag (if one was given), and the id and every class
+    /// found as whole words of the element's id and class tokens?
+    fn fits(&self, el: scraper::ElementRef<'_>) -> bool {
+        let v = el.value();
+        if let Some(tag) = &self.tag {
+            if !v.name().eq_ignore_ascii_case(tag) {
+                return false;
+            }
+        }
+        if let Some(id) = &self.id {
+            if !v.attr("id").is_some_and(|have| has_words(have, id)) {
+                return false;
+            }
+        }
+        self.classes.iter().all(|class| {
+            v.attr("class").is_some_and(|have| {
+                have.split_ascii_whitespace()
+                    .any(|token| has_words(token, class))
+            })
+        })
+    }
+}
+
+/// Lower-case alphanumeric words of `s` (`submit-btn` → `submit`, `btn`).
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Do the words of `needle` appear, in order and next to each other, among
+/// the words of `haystack`? `submit` is in `submit-btn`; `sub` is not.
+fn has_words(haystack: &str, needle: &str) -> bool {
+    let (hay, need) = (words(haystack), words(needle));
+    !need.is_empty() && hay.windows(need.len()).any(|w| w == need.as_slice())
+}
+
+/// If the failed selector is a brittle CSS selector, look for the one
+/// element that still fits it loosely and return a role+name selector for
+/// it.
+///
+/// An element fits when it has the selector's tag (if it names one) and the
+/// selector's id and classes appear as whole words of the element's own id
+/// and class tokens of the same kind: `#submit` fits `id="submit-btn"`, but
+/// `.btn` does not fit `id="submit-btn"` and `#sub` does not fit
+/// `id="submit"`. Only elements with an accessibility role count, and
+/// exactly one must fit.
+fn upgrade_to_semantic(failed: &Selector, html: &str) -> Option<Selector> {
     let Selector::Css(css) = failed else {
         return None;
     };
-
-    // Heuristic: look for an AX node whose css_hint contains the same final
-    // selector token (id / class / tag). If exactly one node matches, return a
-    // role+name selector for it; that is strictly more resilient than the
-    // original CSS.
-    let needle = css
-        .trim_start_matches('.')
-        .trim_start_matches('#')
-        .to_string();
-    let candidates: Vec<_> = tree
-        .walk()
-        .filter(|n| n.css_hint.as_deref().is_some_and(|h| h.contains(&needle)))
-        .collect();
-    if candidates.len() == 1 {
-        let n = candidates[0];
-        return Some(Selector::Role {
-            role: n.role.clone(),
-            name: n.name.clone(),
-        });
+    let target = CompoundTarget::parse(css)?;
+    let doc = Html::parse_document(html);
+    let mut candidates = doc
+        .tree
+        .root()
+        .descendants()
+        .filter_map(scraper::ElementRef::wrap)
+        .filter(|el| target.fits(*el))
+        .filter_map(synthesize_for_element);
+    let node = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
     }
-    None
+    Some(Selector::Role {
+        role: node.role,
+        name: node.name,
+    })
 }
 
 /// If the failed selector is semantic but mis-spelled / case-shifted, look
-/// for the nearest AX match and return its `css_hint` as a CSS selector.
+/// for the one AX node it names (same role, exact or else unique partial
+/// name) and return its `css_hint`, a CSS selector for that element alone.
 fn rewrite_css_hint(failed: &Selector, tree: &AxNode) -> Option<Selector> {
     let query = AxQuery::from_selector(failed)?;
     let node = query.find_in(tree)?;
@@ -210,14 +304,17 @@ fn is_password_element(el: scraper::ElementRef<'_>) -> bool {
 /// can tell, in document order and without duplicates.
 ///
 /// Role and text selectors go through the synthesized accessibility tree and
-/// the CSS hints of every matching node, which is how the Chromium backend
-/// resolves them; a hint that matches several elements yields all of them.
-/// XPath cannot be evaluated here and gives `None`; so does a CSS selector
-/// that does not parse.
+/// the CSS hints of matching nodes. With `broad` every node whose name could
+/// match counts (for safety checks that must see every possible target);
+/// otherwise only the node the backends would act on, as
+/// [`AxQuery::resolve`] picks it, and every equally good node when that pick
+/// is ambiguous. XPath cannot be evaluated here and gives `None`; so does a
+/// CSS selector that does not parse.
 fn resolve_elements<'a>(
     selector: &Selector,
     html: &str,
     doc: &'a Html,
+    broad: bool,
 ) -> Option<Vec<scraper::ElementRef<'a>>> {
     let css_matches = |css: &str| -> Option<Vec<scraper::ElementRef<'a>>> {
         let sel = scraper::Selector::parse(css).ok()?;
@@ -229,9 +326,14 @@ fn resolve_elements<'a>(
         Selector::Role { .. } | Selector::Text(_) => {
             let tree = AxNode::from_html(html);
             let query = AxQuery::from_selector(selector)?;
+            let nodes = match query.resolve(&tree) {
+                Ok(node) if !broad => vec![node],
+                Err(AxResolveError::NotFound) if !broad => Vec::new(),
+                _ => query.find_all_in(&tree),
+            };
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for node in query.find_all_in(&tree) {
+            for node in nodes {
                 let Some(hint) = &node.css_hint else { continue };
                 for el in css_matches(hint).unwrap_or_default() {
                     if seen.insert(el.id()) {
@@ -268,7 +370,7 @@ pub fn targets_password_field(selector: &Selector, html: &str) -> bool {
         return true;
     }
     let doc = Html::parse_document(html);
-    resolve_elements(selector, html, &doc)
+    resolve_elements(selector, html, &doc, true)
         .is_some_and(|els| els.into_iter().any(is_password_element))
 }
 
@@ -279,7 +381,7 @@ fn intended_role(failed: &Selector, html: &str, doc: &Html) -> Option<String> {
     if let Selector::Role { role, .. } = failed {
         return Some(role.clone());
     }
-    match resolve_elements(failed, html, doc)?.as_slice() {
+    match resolve_elements(failed, html, doc, false)?.as_slice() {
         [one] => synthesize_for_element(*one).map(|n| n.role),
         _ => None,
     }
@@ -308,7 +410,7 @@ pub fn verify_healed_selector(
         return Err("healed selector targets a password field".into());
     }
     let doc = Html::parse_document(html);
-    let elements = resolve_elements(healed, html, &doc)
+    let elements = resolve_elements(healed, html, &doc, false)
         .ok_or_else(|| "healed selector cannot be checked against the page".to_string())?;
     let [element] = elements.as_slice() else {
         return Err(format!(
@@ -507,13 +609,21 @@ mod tests {
         verify_healed_selector(&failed, &Selector::role_named("button", "Sign in"), LOGIN).unwrap();
         let err = verify_healed_selector(&failed, &Selector::css("#user"), LOGIN).unwrap_err();
         assert!(err.contains("role"), "{err}");
-        // Role-less hints that match several elements are refused, since the
-        // backend would act on the first of them.
+        // Elements without id or class get a structural hint that names them
+        // alone, so "Delete" next to a plain "Save" checks out; two equally
+        // good "Delete" buttons do not.
         let plain = "<button>Save</button><button>Delete</button>";
+        verify_healed_selector(
+            &Selector::css("#old"),
+            &Selector::role_named("button", "Delete"),
+            plain,
+        )
+        .unwrap();
+        let twice = "<button>Delete</button><button>Delete</button>";
         assert!(verify_healed_selector(
             &Selector::css("#old"),
             &Selector::role_named("button", "Delete"),
-            plain
+            twice
         )
         .is_err());
         // One-time codes count as secrets too.
@@ -522,6 +632,39 @@ mod tests {
         assert!(
             verify_healed_selector(&Selector::css("#old"), &Selector::css("#code"), otp).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn dot_btn_does_not_heal_to_an_element_whose_id_merely_contains_btn() {
+        let html = r#"<body><button id="submit-btn">Delete account</button>
+            <a href="/home">Home</a></body>"#;
+        let ctx = HealingContext {
+            html: html.into(),
+            ..ctx_for(Selector::css(".btn"))
+        };
+        let decision = DefaultHealing::new().heal(&ctx).await;
+        assert!(matches!(decision, HealingDecision::GiveUp), "{decision:?}");
+        // A whole word of the same kind (id) still heals; a part of a word,
+        // or the word under another tag, does not.
+        let heal = |css: &'static str| {
+            let ctx = HealingContext {
+                html: html.into(),
+                ..ctx_for(Selector::css(css))
+            };
+            async move { DefaultHealing::new().heal(&ctx).await }
+        };
+        match heal("#submit").await {
+            HealingDecision::Retry(Selector::Role { role, name }) => {
+                assert_eq!(
+                    (role.as_str(), name.as_deref()),
+                    ("button", Some("Delete account"))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        for css in ["#sub", "a#submit", "button.submit", "#submit-btn-old"] {
+            assert!(matches!(heal(css).await, HealingDecision::GiveUp), "{css}");
+        }
     }
 
     #[tokio::test]

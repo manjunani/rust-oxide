@@ -19,7 +19,8 @@ use crate::action::{ScrollDirection, Selector};
 use crate::backend::BrowserBackend;
 use crate::error::{BrowserError, Result};
 use crate::healing::{
-    targets_password_field, DefaultHealing, HealingContext, HealingDecision, HealingStrategy,
+    targets_password_field, verify_healed_selector, DefaultHealing, HealingContext,
+    HealingDecision, HealingStrategy,
 };
 use crate::netguard::{non_public_reason, HostResolver, SystemResolver};
 
@@ -357,16 +358,24 @@ impl BrowserSession {
                         last_error = Some(err);
                         break;
                     }
+                    // Every healed selector is checked against the snapshot:
+                    // one element, the original target's role, no password
+                    // field. A strategy that names some other element is
+                    // refused rather than acted on.
                     let decision = match self.healing.heal(&ctx).await {
-                        HealingDecision::Retry(new_sel)
-                            if targets_password_field(&new_sel, &ctx.html) =>
-                        {
-                            tracing::warn!(
-                                action = action_name,
-                                strategy = self.healing.label(),
-                                "healed selector targets a password field; refused"
-                            );
-                            HealingDecision::GiveUp
+                        HealingDecision::Retry(new_sel) => {
+                            match verify_healed_selector(&selector, &new_sel, &ctx.html) {
+                                Ok(()) => HealingDecision::Retry(new_sel),
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        action = action_name,
+                                        strategy = self.healing.label(),
+                                        to = %new_sel.label(),
+                                        "healed selector refused: {reason}"
+                                    );
+                                    HealingDecision::GiveUp
+                                }
+                            }
                         }
                         other => other,
                     };
@@ -728,6 +737,26 @@ mod tests {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             HealingDecision::Retry(self.0.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn a_healed_selector_with_another_role_is_refused() {
+        let mock = Arc::new(MockBackend::new());
+        mock.register_page(URL, LOGIN);
+        // The button fails; the strategy proposes the email textbox.
+        let strategy = Arc::new(Propose(Selector::css("#user"), Default::default()));
+        let session =
+            BrowserSession::new(mock.clone(), strategy.clone()).with_host_resolver(resolver());
+        session.navigate(URL).await.unwrap();
+        let button = Selector::role_named("button", "Sign in");
+        mock.fail_once(button.clone());
+        assert!(session.click(&button).await.is_err());
+        assert_eq!(strategy.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(session.stats().healing_retries, 0);
+        assert!(!mock
+            .actions()
+            .iter()
+            .any(|a| matches!(a, MockAction::Click(..))));
     }
 
     #[tokio::test]

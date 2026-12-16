@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ingest_record` gives each reference edge a deterministic id (`ingest_edge_id(from, label, to)`), so re-ingesting a record is idempotent, and it removes the edges an earlier ingest of that record made that it no longer has (changed or dropped foreign keys). A string is a reference only in the form `<resource>:<id>` with a known resource: one listed in the new `ingest_record_with` / `IngestOptions::resources` (also the `resources` field of the bus `ingest` method), or, by default, only when it names a non-placeholder node already in the graph. `"Error: timeout"`, `"12:34"` and `"mailto:x"` now stay properties, and every field, references included, is kept in the node's properties. `add_edge` with an existing id now replaces the edge in every index (in-memory, SQLite and Neo4j stores); new `GraphStore::remove_edge`. Graphs ingested by earlier versions keep their old random-id edges until rebuilt.
 
+### Fixed — browser selector matching (2026-12-16)
+
+- `oxide-browser-sh`: role/text selectors prefer an exact (case- and whitespace-insensitive) accessible name, use a substring only when it names one element, and return the new `BrowserError::AmbiguousSelector` instead of the first of several matches. CSS hints are escaped and unique (structural `:nth-of-type` path as a fallback), so "Delete" no longer clicks a plain "Save" button. `DefaultHealing` matches whole id/class words of the same kind and tag (`.btn` no longer heals to `#submit-btn`), and `BrowserSession` runs `verify_healed_selector` on every healed selector.
+
+### Fixed — mesh delivery to remote peers (2026-12-16)
+
+- `oxide-mesh`: remote TCP/TLS peers now receive the messages routed to them (written back as JSON lines; `TcpClient::recv` reads them) instead of having them dropped once their channel filled. `MeshHandle::publish` rejects a `from` other than the handle's id (`MeshError::SenderMismatch`) and reports a full or closed recipient for `Direct` (and for a `Task` nobody could take) as `MeshError::Undeliverable`; other fan-out stays best effort and is counted in `LocalMesh::dropped_messages`. A closing connection no longer evicts a newer connection that reused its id (`MeshHandle::leave`).
+
+### Fixed — `BudgetGuard` overshoot under concurrency (2026-12-16)
+
+- `BudgetGuard` now reserves each call's worst case (prompt estimate + `max_tokens`, or `DEFAULT_COMPLETION_RESERVE` = 16,000 when unset; change with `with_completion_reserve`) under one lock before sending, so concurrent calls can no longer all pass the check and overshoot the dollar or token cap. After the call the reservation is released and actual usage charged; failed calls are charged nothing, cancelled calls their full reservation. `BudgetState` gains `dollars_reserved` and `tokens_reserved`. Requests whose worst case does not fit the remaining budget are now refused up front, so small token caps need `max_tokens` or a smaller reserve.
+
 ### Added — `oxide-toolset` (2026-12-15)
 
 - New crate and binary: serves a tool registry as three MCP tools, `search_tools` (BM25 over names, descriptions and parameters, with API word aliases such as repository → repo), `describe_tool` and `call_tool` (keeps chosen `fields`, drops nulls, caps the reply at `max_chars`). On the GitHub REST spec (1,295 tools) the `tools/list` reply drops from 188,864 to 312 tokens (o200k); see `docs/toolset-benchmarks.md`.
