@@ -127,7 +127,19 @@ fn assert_rust_is_clean(dir: &Path) {
             }
         }
         if !is_lib {
-            assert_eq!(fns, ["main"], "{file} must define only `main`");
+            // `main` plus the fixed-name helpers the emitter may add.
+            let helpers = ["oxide_json_arg", "oxide_read_files", "oxide_read_file_arg"];
+            assert_eq!(
+                fns.first().map(String::as_str),
+                Some("main"),
+                "{file} must start with `main`"
+            );
+            for f in &fns[1..] {
+                assert!(
+                    helpers.contains(&f.as_str()),
+                    "{file} defines unexpected fn `{f}`"
+                );
+            }
         }
 
         // Payload words may survive inside a sanitised identifier
@@ -418,7 +430,7 @@ fn hostile_openapi_spec_cannot_inject() {
     let lib = read(&out, "src/lib.rs");
     assert!(
         lib.contains(
-            r#"format!("{base}/x\", base = self.base_url); pwned_marker(); let url = format!(\"{path_arg0}", base = self.base_url, path_arg0 = base);"#
+            r#"format!("{base}/x\", base = self.base_url); pwned_marker(); let url = format!(\"{path_arg0}", base = self.base_url, path_arg0 = Self::oxide_path_segment(&base.to_string())?);"#
         ),
         "hostile path should be an escaped part of the URL template\n{lib}"
     );
@@ -427,7 +439,10 @@ fn hostile_openapi_spec_cannot_inject() {
         lib.contains("{base}/items/{path_arg0}/{self_}/{{missing}}/{{{{x}}}}"),
         "{lib}"
     );
-    assert!(lib.contains("path_arg0 = r#type, self_ = self_"), "{lib}");
+    assert!(
+        lib.contains("path_arg0 = Self::oxide_path_segment(&r#type.to_string())?, self_ = Self::oxide_path_segment(&self_.to_string())?"),
+        "{lib}"
+    );
     assert!(lib.contains(r#"#[serde(rename = "\"; pwned_marker(); std::process::exit(1); //")]"#));
     assert!(lib.contains("pub struct Self_ {"));
     assert!(lib.contains("pub async fn self_(&self, body: Self_)"));
@@ -754,6 +769,7 @@ fn hostile_ir(protocol: Protocol) -> ApiSpec {
         operations,
         raw_spec: None,
         proto: None,
+        auth: Vec::new(),
     }
 }
 
@@ -796,7 +812,7 @@ fn normal_specs_stay_clean_and_keep_their_metadata() {
     let lib = read(tmp.path(), "src/lib.rs");
     assert!(
         lib.contains(
-            "let url = format!(\"{base}/pets/{pet_id}\", base = self.base_url, pet_id = pet_id);"
+            "let url = format!(\"{base}/pets/{pet_id}\", base = self.base_url, pet_id = Self::oxide_path_segment(&pet_id.to_string())?);"
         ),
         "{lib}"
     );

@@ -741,6 +741,7 @@ fn build_spec(fds: &FileDescriptorSet, main_name: &str) -> Result<ApiSpec> {
             package_module: package_has_code.then(|| package_module_parts(&package).join("::")),
             type_paths,
         }),
+        auth: Vec::new(),
     })
 }
 
